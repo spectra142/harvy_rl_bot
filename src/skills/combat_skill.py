@@ -91,7 +91,7 @@ class CombatSkill(BaseSkill):
             return self._back, reward - 0.1, done, info
 
         # Ensure we have a weapon equipped.
-        weapon_action = self._select_weapon_action(obs)
+        weapon_action = self._select_weapon_action(obs, raw_obs)
         if weapon_action is not None:
             info["action"] = "equip_weapon"
             return weapon_action, reward, False, info
@@ -105,16 +105,15 @@ class CombatSkill(BaseSkill):
         info["target"] = target["type"]
         info["distance"] = target["distance"]
 
-        # If target is far, approach.
-        if target["distance"] > self.attack_range:
-            info["action"] = "approach"
-            return self._forward, reward, False, info
-
         # Face target horizontally before attacking.
         yaw_error = self._yaw_error_to_target(obs, target)
         if abs(yaw_error) > 10:
             info["action"] = "face_target"
-            return self._turn_left_15 if yaw_error < 0 else self._turn_right_15, reward, False, info
+            return self._turn_left_15 if yaw_error > 0 else self._turn_right_15, reward, False, info
+
+        if target["distance"] > self.attack_range:
+            info["action"] = "approach"
+            return self._forward, reward, False, info
 
         # In range and facing: attack with occasional strafe.
         if self.step_count % 5 == 0:
@@ -122,40 +121,19 @@ class CombatSkill(BaseSkill):
             return self._left if self.step_count % 10 == 0 else self._right, reward, False, info
 
         info["action"] = "attack"
-        # Small reward for maintaining contact; actual kill reward comes from env.
-        reward += 0.02
+        entities = raw_obs.get("obs", {}).get("nearby_entities", [])
+        if target["index"] < len(entities):
+            info["command"] = {"targetId": entities[target["index"]]["id"]}
         return self._attack, reward, False, info
 
-    def _select_weapon_action(self, obs: Dict[str, np.ndarray]) -> int:
-        """Return hotbar action if current held item is not the best weapon."""
-        held_id = int(obs["self_held_item_id"][0])
-        held_name = None
-        for name, idx in ITEM_TO_ID.items():
-            if idx == held_id:
-                held_name = name
+    def _select_weapon_action(self, obs, raw_obs):
+        hotbar = raw_obs.get("obs", {}).get("self", {}).get("hotbar", [])
+        for weapon in WEAPON_PRIORITY:
+            if weapon in hotbar:
+                if int(obs["self_held_item_id"][0]) != ITEM_TO_ID[weapon]:
+                    return self._hotbar_indices[hotbar.index(weapon)]
                 break
-
-        # Find best weapon in inventory (slots 0-8 correspond to hotbar).
-        inv = obs["inventory"]
-        best_weapon_name = None
-        best_weapon_slot = -1
-        for slot in range(9):
-            # We don't know which hotbar slot has which item from inventory alone.
-            # Approximation: scan weapon list and pick first found in inventory.
-            for weapon in WEAPON_PRIORITY:
-                weapon_id = ITEM_TO_ID.get(weapon)
-                if weapon_id is not None and inv[weapon_id] > 0:
-                    best_weapon_name = weapon
-                    best_weapon_slot = slot
-                    break
-            if best_weapon_name:
-                break
-
-        if best_weapon_name is None:
-            return None
-        if held_name == best_weapon_name:
-            return None
-        return self._hotbar_indices[best_weapon_slot]
+        return None
 
     def _find_target(self, obs: Dict[str, np.ndarray]) -> Dict[str, Any]:
         """Return nearest hostile entity within approach_range."""
@@ -189,7 +167,7 @@ class CombatSkill(BaseSkill):
         idx = target["index"]
         dx = float(obs["entity_positions"][idx][0])
         dz = float(obs["entity_positions"][idx][2])
-        yaw_to_target = np.degrees(np.arctan2(dx, dz))
+        yaw_to_target = np.degrees(np.arctan2(-dx, -dz))
         self_yaw = float(obs["self_yaw"][0])
         error = yaw_to_target - self_yaw
         while error > 180:

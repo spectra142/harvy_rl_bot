@@ -124,7 +124,7 @@ class LearningTrace(BaseCallback):
             if math.isfinite(float(reward)):
                 self.window.setdefault("reward", []).append(float(reward))
             else:
-                self.non_finite_rewards += 1
+                raise FloatingPointError("Non-finite training reward")
         for info in infos:
             self.window_overrides += int(bool(info.get("overridden", False)))
             signals = info.get("reward_signal", {}) or {}
@@ -168,8 +168,20 @@ class LearningTrace(BaseCallback):
         self.window_steps = 0
         self.window_overrides = 0
 
+    def _capture_update(self):
+        values = self.model.logger.name_to_value
+        losses = {key: float(values[key]) for key in self.LOSS_KEYS if key in values}
+        if losses:
+            if not all(math.isfinite(value) for value in losses.values()):
+                raise FloatingPointError(f"Non-finite PPO update: {losses}")
+            self.rows.append({"timesteps": self.num_timesteps, "ppo_update": losses})
+
+    def _on_rollout_start(self):
+        self._capture_update()
+
     def _on_training_end(self) -> None:
         self._flush()
+        self._capture_update()
 
 
 def make_env(repo: Path, config: dict[str, Any], host: str, port: int,
@@ -188,23 +200,8 @@ def make_env(repo: Path, config: dict[str, Any], host: str, port: int,
     return raw, Monitor(raw)
 
 
-TASKS = {
-    "survive_5min": {"max_steps": 6000, "target": 6000, "kind": "survival"},
-    "gather_8_logs": {"max_steps": 4000, "target": 8, "kind": "logs"},
-    "break_16_stone": {"max_steps": 8000, "target": 16, "kind": "stone"},
-    "kill_1_hostile": {"max_steps": 2000, "target": 1, "kind": "hostile"},
-}
-
-
-def inventory_value(info: dict, kind: str) -> float:
-    inventory = info.get("inventory_counts", {}) or {}
-    if kind == "logs":
-        return float(sum(v for k, v in inventory.items() if k.endswith("_log")))
-    if kind == "stone":
-        return float(inventory.get("cobblestone", 0))
-    if kind == "hostile":
-        return float(info.get("hostiles_killed", 0))
-    return 0.0
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from common.benchmarks import TASKS, Progress
 
 
 def verify_checkpoint(path: Path, live_model: PPO | None, device: str) -> tuple[PPO, dict]:
@@ -242,7 +239,7 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
         for task_index, name in enumerate(task_names):
             task = TASKS[name]
             for episode_index in range(episodes):
-                episode_seed = seed + 1000 + task_index * 100 + episode_index
+                episode_seed = (seed + 1000 + task_index * episodes + episode_index) % 2**32
                 seed_all(episode_seed)
                 obs, info = wrapped_env.reset(seed=episode_seed)
                 if raw_env.sock is None:
@@ -266,7 +263,7 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                 total_reward = 0.0
                 overrides = 0
                 min_health = float(info.get("health", 20.0))
-                best_value = inventory_value(info, task["kind"])
+                progress = Progress(name, raw_env, info, obs)
                 signal_totals: dict[str, float] = {}
                 steps = 0
                 terminated = truncated = False
@@ -280,17 +277,15 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                     steps += 1
                     total_reward += float(reward)
                     min_health = min(min_health, float(info.get("health", 20.0)))
-                    best_value = max(best_value, inventory_value(info, task["kind"]))
+                    progress.update(obs, info, terminated)
                     overrides += int(bool(info.get("overridden", False)))
                     for key, value in (info.get("reward_signal", {}) or {}).items():
                         parsed = number(value)
                         if parsed is not None:
                             signal_totals[key] = signal_totals.get(key, 0.0) + parsed
-                success = (
-                    steps >= task["target"] and info.get("termination_reason") != "death"
-                    if task["kind"] == "survival"
-                    else best_value >= task["target"]
-                )
+                    if progress.value >= task["target"]:
+                        break
+                success = progress.finish()
                 survived = (
                     float(info.get("health", 0)) > 0
                     and info.get("termination_reason") != "death"
@@ -304,7 +299,7 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                     "total_reward": total_reward,
                     "final_health": float(info.get("health", 0)),
                     "minimum_health": min_health,
-                    "measured_value": best_value,
+                    "measured_value": progress.value,
                     "reward_signal_totals": signal_totals,
                     "action_overrides": overrides,
                     "termination_reason": info.get("termination_reason"),
@@ -354,7 +349,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tasks", default=",".join(TASKS))
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--log-every", type=int, default=128)
-    parser.add_argument("--out", type=Path, default=Path("./harvy-baseline"))
+    parser.add_argument("--out", type=Path, default=Path.home() / "harvy-baselines" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     return parser.parse_args()
 
 
@@ -371,18 +366,20 @@ def main() -> int:
     config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     env_cfg, train_cfg = config.get("environment", {}), config.get("training", {})
     train_host = args.train_host or env_cfg.get("host", "localhost")
-    train_port = args.train_port or int(env_cfg.get("port", 9876))
+    train_port = int(env_cfg.get("port", 9876)) if args.train_port is None else args.train_port
     eval_host = args.eval_host or train_host
-    eval_port = args.eval_port or train_port + 1
+    eval_port = train_port + 1 if args.eval_port is None else args.eval_port
     endpoints = validate_endpoints(train_host, train_port, eval_host, eval_port)
     task_names = [x.strip() for x in args.tasks.split(",") if x.strip()]
     if not task_names or any(x not in TASKS for x in task_names):
         raise BaselineError(f"Choose tasks from: {', '.join(TASKS)}")
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    if len(set(seeds)) != len(seeds) or any(s < 0 or s >= 2**32 for s in seeds):
+        raise BaselineError("Use distinct nonnegative seeds below 2**32")
     if not seeds:
         raise BaselineError("At least one seed is required")
 
-    n_steps = args.ppo_n_steps or min(int(train_cfg.get("n_steps", 2048)), args.timesteps)
+    n_steps = args.ppo_n_steps if args.ppo_n_steps is not None else min(int(train_cfg.get("n_steps", 2048)), args.timesteps)
     if n_steps < 2:
         raise BaselineError("PPO rollout length must be at least 2")
     batch_size = min(int(train_cfg.get("batch_size", 64)), n_steps)
@@ -397,7 +394,7 @@ def main() -> int:
     output_dir = args.out.expanduser().resolve()
     if output_dir == repo or repo in output_dir.parents:
         raise BaselineError("Keep --out outside the checkout so the repository stays untouched")
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=False)
     reports = []
 
     sys.path.insert(0, str(repo / "src"))
@@ -413,6 +410,8 @@ def main() -> int:
         try:
             live_model = create_ppo_agent(
                 env=train_env,
+                network=config.get("network"),
+                seed=seed,
                 tensorboard_log=str(run_dir / "tensorboard"),
                 device=device,
                 learning_rate=float(train_cfg.get("learning_rate", 3e-4)),
@@ -433,12 +432,13 @@ def main() -> int:
             train_env.close()
             raise
 
-        initial_eval, initial_integrity = evaluate(
-            repo, config, initial_path, {"host": eval_host, "port": eval_port},
-            seed, args.episodes, task_names, device, live_model,
-        )
-        trace = LearningTrace(args.log_every)
         try:
+            initial_eval, initial_integrity = evaluate(
+                repo, config, initial_path, {"host": eval_host, "port": eval_port},
+                seed, args.episodes, task_names, device, live_model,
+            )
+            seed_all(seed)
+            trace = LearningTrace(args.log_every)
             started = time.monotonic()
             live_model.learn(total_timesteps=args.timesteps, callback=trace)
             training_seconds = time.monotonic() - started

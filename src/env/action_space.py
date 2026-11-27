@@ -104,13 +104,13 @@ def action_index_to_command(action_idx: int) -> Dict[str, Any]:
         cmd["forward"] = 1
         cmd["sprint"] = 1
     elif name == "turn_left_15":
-        cmd["yaw_delta"] = -15
-    elif name == "turn_right_15":
         cmd["yaw_delta"] = 15
+    elif name == "turn_right_15":
+        cmd["yaw_delta"] = -15
     elif name == "turn_left_45":
-        cmd["yaw_delta"] = -45
-    elif name == "turn_right_45":
         cmd["yaw_delta"] = 45
+    elif name == "turn_right_45":
+        cmd["yaw_delta"] = -45
     elif name == "look_up_15":
         cmd["pitch_delta"] = 15
     elif name == "look_down_15":

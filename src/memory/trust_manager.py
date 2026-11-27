@@ -40,6 +40,10 @@ class TrustManager:
     def is_hostile(self, uuid_or_name: str) -> bool:
         return self.kb.is_hostile(uuid_or_name)
 
+    def _player_key(self, name):
+        player = self.kb.get_player_by_name(name)
+        return player["uuid"] if player else "name:" + name.casefold()
+
     def handle_chat(self, chat_event: dict) -> Optional[str]:
         """Process an owner/ally chat command. Returns response text or None."""
         if not chat_event:
@@ -60,13 +64,13 @@ class TrustManager:
         args = parts[2:]
 
         if cmd == "trust" and args:
-            self.trust_player("", args[0])
+            self.trust_player(self._player_key(args[0]), args[0])
             return f"{args[0]} is now trusted."
         if cmd == "hostile" and args:
-            self.mark_hostile("", args[0])
+            self.mark_hostile(self._player_key(args[0]), args[0])
             return f"{args[0]} is now hostile."
         if cmd == "neutral" and args:
-            self.neutral_player("", args[0])
+            self.neutral_player(self._player_key(args[0]), args[0])
             return f"{args[0]} is now neutral."
 
         return None

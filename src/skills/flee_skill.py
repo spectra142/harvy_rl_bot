@@ -27,7 +27,8 @@ class FleeSkill(BaseSkill):
         self._turn_right_45 = ACTION_NAMES.index("turn_right_45")
 
     def can_use(self, obs: Dict[str, np.ndarray], raw_obs: Dict[str, Any]) -> bool:
-        return self._nearest_hostile_distance(obs) is not None
+        distance = self._nearest_hostile_distance(obs)
+        return distance is not None and distance < self.safe_distance
 
     def step(
         self, obs: Dict[str, np.ndarray], raw_obs: Dict[str, Any]
@@ -52,7 +53,7 @@ class FleeSkill(BaseSkill):
 
         if abs(yaw_error) > 15:
             info["action"] = "face_away"
-            return self._turn_left_45 if yaw_error < 0 else self._turn_right_45, -0.02, False, info
+            return self._turn_left_45 if yaw_error > 0 else self._turn_right_45, -0.02, False, info
 
         info["action"] = "sprint_away"
         return self._sprint_forward, -0.01, False, info
@@ -85,7 +86,7 @@ class FleeSkill(BaseSkill):
         }
 
     def _yaw_error_to_vector(self, obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
-        yaw_to_target = math.degrees(math.atan2(dx, dz))
+        yaw_to_target = math.degrees(math.atan2(-dx, -dz))
         self_yaw = float(obs["self_yaw"][0])
         error = yaw_to_target - self_yaw
         while error > 180:

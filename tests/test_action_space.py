@@ -30,7 +30,7 @@ def test_move_forward():
 
 def test_turn_right_45():
     cmd = action_index_to_command(ACTION_NAMES.index("turn_right_45"))
-    assert cmd["yaw_delta"] == 45
+    assert cmd["yaw_delta"] == -45
 
 
 def test_hotbar_5():

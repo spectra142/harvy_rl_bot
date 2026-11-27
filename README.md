@@ -5,7 +5,7 @@ Harvy is a work-in-progress Minecraft Java bot. The Python side trains a PPO pol
 ## Requirements
 
 - Python 3.10+
-- Node.js 18+
+- Node.js 22+
 - Minecraft Java Edition server on a private network that you own or are allowed to use
 - Git
 - MIT License: [LICENSE](LICENSE)
@@ -18,7 +18,7 @@ cd harvy_rl_bot
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-cd bot && npm install && cd ..
+npm ci --prefix bot
 ```
 
 Edit `configs/default.yaml`. Set `environment.mc_host`, `mc_port`, `mc_username`, and `mc_version`, and set `owner.name`. Keep the Minecraft server and bot on your private server or LAN.
@@ -43,7 +43,7 @@ To evaluate a saved model using the built-in benchmark script, run `src/eval.py`
 
 ## Reproducible baseline
 
-The baseline runner records initial and post-training behavior, PPO reward/loss traces, survival, log and cobblestone collection, reward signals, action overrides, and checkpoint hashes/reload checks. Training and evaluation use separate private TCP bridge ports. Run two Mineflayer processes with distinct usernames; keep the evaluation bridge on a resettable private test world for repeatable comparisons.
+The baseline runner records initial and post-training behavior, PPO reward/loss traces, survival, log collection and stone mining, reward signals, action overrides, and checkpoint hashes/reload checks. Training and evaluation use separate private TCP bridge ports. Run two Mineflayer processes with distinct usernames; keep the evaluation bridge on a resettable private test world for repeatable comparisons.
 
 ```bash
 source .venv/bin/activate
@@ -62,7 +62,7 @@ cd bot
 MC_HOST=127.0.0.1 MC_PORT=25566 MC_USERNAME=HarvyEval TCP_PORT=9877 node index.js
 ```
 
-Use `--episodes 1 --seeds 17` for a shorter run. `--tasks` accepts any comma-separated subset of `survive_5min,gather_8_logs,break_16_stone,kill_1_hostile`. The runner rejects public bridge addresses and writes all checkpoints and reports outside the checkout.
+Use `--episodes 1 --seeds 17` for a shorter run. `--tasks` accepts any comma-separated subset of `survive_5min,gather_8_logs,break_16_stone,kill_1_hostile,survive_combat_1min`. The runner rejects public bridge addresses and writes all checkpoints and reports outside the checkout.
 
 ## Layout
 

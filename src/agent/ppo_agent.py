@@ -1,6 +1,7 @@
 """PPO agent setup for Harvy v2."""
 
 import os
+from copy import deepcopy
 from typing import Optional
 
 import gymnasium as gym
@@ -27,13 +28,16 @@ def create_ppo_agent(
     vf_coef: float = 0.5,
     max_grad_norm: float = 0.5,
     verbose: int = 1,
+    network=None,
+    seed=None,
 ) -> PPO:
     """Create a PPO agent with the custom feature extractor."""
 
+    network = network or {}
     policy_kwargs = dict(
         features_extractor_class=HarvyFeatureExtractor,
-        features_extractor_kwargs=dict(features_dim=256),
-        net_arch=dict(pi=[256, 128], vf=[256, 128]),
+        features_extractor_kwargs=dict(features_dim=network.get("features_dim", 256)),
+        net_arch=dict(pi=network.get("policy_hidden", [256, 128]), vf=network.get("value_hidden", [256, 128])),
         activation_fn=torch.nn.ReLU,
     )
 
@@ -43,6 +47,7 @@ def create_ppo_agent(
         "MultiInputPolicy",
         env,
         policy_kwargs=policy_kwargs,
+        seed=seed,
         learning_rate=learning_rate,
         n_steps=n_steps,
         batch_size=batch_size,
@@ -81,4 +86,17 @@ def load_agent(path: str, env: gym.Env, device: str = "auto") -> Optional[PPO]:
     if not os.path.exists(path):
         print(f"Checkpoint not found: {path}")
         return None
-    return PPO.load(path, env=env, device=device)
+    try:
+        return PPO.load(path, env=env, device=device)
+    except ValueError as exc:
+        if "Observation spaces do not match" not in str(exc):
+            raise
+        # Only migrate the exact bounds used by the older Harvy encoder.
+        legacy = deepcopy(env.observation_space)
+        for key, high in (("voxel_grid", 255), ("entity_healths", 100)):
+            space = legacy[key]
+            legacy.spaces[key] = gym.spaces.Box(0, high, space.shape, dtype=space.dtype)
+        if PPO.load(path, device=device).observation_space != legacy:
+            raise
+    return PPO.load(path, env=env, device=device,
+                    custom_objects={"observation_space": env.observation_space})

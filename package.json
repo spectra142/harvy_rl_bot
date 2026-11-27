@@ -5,8 +5,7 @@
   "private": true,
   "scripts": {
     "start:bot": "cd bot && node index.js",
-    "start:web": "source .venv/bin/activate && uvicorn src.web.main:app --reload --port 8080",
-    "check": "node --check bot/index.js && node --check bot/src/*.js",
+    "check": "node --check bot/index.js && for f in bot/src/*.js; do node --check \"$f\" || exit 1; done",
     "test": "bash test.sh"
   }
 }

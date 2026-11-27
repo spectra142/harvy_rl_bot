@@ -7,7 +7,7 @@ from skills.combat_skill import CombatSkill
 from env.action_space import ACTION_NAMES, LOW_LEVEL_ACTION_COUNT
 
 
-def _obs_with_hostile(distance: float, dx: float = 0.0, dz: float = 1.0, weapon_in_inv: bool = True):
+def _obs_with_hostile(distance: float, dx: float = 0.0, dz: float = -1.0, weapon_in_inv: bool = True):
     from env.observation import ITEM_TO_ID
     obs = {
         "self_health": np.array([20.0], dtype=np.float32),
@@ -62,7 +62,7 @@ def test_combat_skill_faces_target_before_attacking():
 def test_combat_skill_attacks_when_aligned():
     skill = CombatSkill()
     skill.activate()
-    obs = _obs_with_hostile(2.0, dx=0.0, dz=1.0)
+    obs = _obs_with_hostile(2.0, dx=0.0, dz=-1.0)
     # First call faces target (already aligned, small error OK).
     action, reward, done, info = skill.step(obs, {})
     # If aligned, it should attack.
@@ -73,7 +73,7 @@ def test_combat_skill_attacks_when_aligned():
 def test_skill_executor_routes_skill_action():
     executor = SkillExecutor([CombatSkill()])
     combat_action = LOW_LEVEL_ACTION_COUNT + 0
-    obs = _obs_with_hostile(2.0, dx=0.0, dz=1.0)
+    obs = _obs_with_hostile(2.0, dx=0.0, dz=-1.0)
     low, reward, done, info = executor.step(combat_action, obs, {})
     assert info["skill"] == "combat"
     assert low < LOW_LEVEL_ACTION_COUNT
@@ -93,8 +93,8 @@ def test_combat_skill_switches_weapon_when_unarmed():
     skill.activate()
     obs = _obs_with_hostile(2.0, weapon_in_inv=True)
     obs["self_held_item_id"] = np.array([0.0], dtype=np.float32)  # empty hand
-    action, reward, done, info = skill.step(obs, {})
-    assert ACTION_NAMES[action].startswith("hotbar")
+    action, reward, done, info = skill.step(obs, {"obs":{"self":{"hotbar":[None,"wooden_sword"]}}})
+    assert ACTION_NAMES[action] == "hotbar_2"
     assert info["action"] == "equip_weapon"
 
 
@@ -103,7 +103,7 @@ def test_flee_skill_runs_from_hostile():
     skill = FleeSkill()
     skill.activate()
     # Hostile behind the bot; fleeing away means sprinting forward.
-    action, reward, done, info = skill.step(_obs_with_hostile(3.0, dx=0.0, dz=-1.0), {})
+    action, reward, done, info = skill.step(_obs_with_hostile(3.0, dx=0.0, dz=1.0), {})
     assert ACTION_NAMES[action] == "sprint_forward"
     assert info["action"] == "sprint_away"
 
@@ -111,7 +111,7 @@ def test_flee_skill_runs_from_hostile():
 def test_gather_skill_finds_target_block():
     from skills.gather_skill import GatherSkill
     from env.observation import ITEM_TO_ID
-    skill = GatherSkill()
+    skill = GatherSkill([17])
     obs = _obs_with_hostile(50.0)  # no entities
     # Put a log in the voxel grid at relative position (1, 0, 1).
     obs["voxel_grid"] = np.zeros((11, 11, 7), dtype=np.float32)
@@ -125,6 +125,7 @@ def test_build_skill_places_blocks():
     from env.observation import ITEM_TO_ID
     skill = BuildSkill()
     obs = _obs_with_hostile(50.0)
+    obs["voxel_grid"] = np.zeros((11,11,7))
     obs["inventory"][ITEM_TO_ID["cobblestone"]] = 64.0
     skill.activate()
     # First block is at (0,0,2), within placement range.

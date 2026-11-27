@@ -19,19 +19,12 @@ function checkSurvival(bot) {
   const pos = bot.entity.position;
 
   // 1. Suffocation: head in solid block.
-  const headBlock = bot.blockAt({
-    x: Math.floor(pos.x),
-    y: Math.floor(pos.y + bot.entity.height),
-    z: Math.floor(pos.z),
-  });
+  const headBlock = bot.blockAt(new Vec3(Math.floor(pos.x), Math.floor(pos.y + bot.entity.height), Math.floor(pos.z)));
   if (
     headBlock &&
-    headBlock.name !== "air" &&
-    headBlock.name !== "cave_air" &&
-    headBlock.name !== "water" &&
-    headBlock.name !== "flowing_water"
+    headBlock.boundingBox === "block" && bot.canDigBlock(headBlock)
   ) {
-    if (bot.canDigBlock(headBlock)) {
+    if (!bot.targetDigBlock) {
       bot.dig(headBlock).catch(() => {});
     }
     return { active: true, action: "break_head", reason: "suffocating" };
@@ -55,7 +48,7 @@ function checkSurvival(bot) {
   }
 
   // 3. Void fall.
-  if (pos.y < VOID_Y + 10) {
+  if (pos.y < (bot.game.minY ?? VOID_Y)) {
     bot.setControlState("jump", true);
     return { active: true, action: "jump", reason: "near_void" };
   }

@@ -88,7 +88,7 @@ class MinecraftEnv(gym.Env):
 
     def _mark_socket_dead(self) -> None:
         sock, self.sock = self.sock, None
-        self._recv_buffer = ""
+        self._recv_buffer = b""
         self._recv_queue.clear()
         if sock is not None:
             try:
@@ -165,9 +165,11 @@ class MinecraftEnv(gym.Env):
 
         obs = build_observation(raw)
         if obs is None:
-            obs = self._dummy_observation()
+            raise ConnectionError(f"Invalid observation from bridge: {raw.get('error', 'missing obs')}")
         self._last_obs = obs
         self._last_raw_obs = raw
+        self.reward_calculator.prev_health = float(obs["self_health"][0])
+        self.reward_calculator.prev_inventory_sum = float(obs["inventory"].sum())
         info = self._build_info(raw)
         return obs, info
 
@@ -178,6 +180,7 @@ class MinecraftEnv(gym.Env):
         action = int(np.clip(action, 0, self.action_space.n - 1))
 
         # Allow trusted queued commands to override the RL action for one step.
+        self._reply = None
         action = self._poll_command(action)
 
         # Resolve high-level skill actions to low-level commands.
@@ -192,22 +195,17 @@ class MinecraftEnv(gym.Env):
                 )
 
         if self.sock:
-            self._send({"action": action_index_to_command(low_action), "seq": self.current_step})
+            self._send({"action": {**action_index_to_command(low_action), **skill_info.get("command", {})}, "chat": self._reply, "seq": self.current_step})
             raw = self._recv()
         else:
             raw = None
 
         if raw is None:
-            obs = self._dummy_observation()
-            reward = -1.0
-            terminated = True
-            truncated = False
-            info = {"connection_lost": True, "termination_reason": "connection_lost"}
-            return obs, reward, terminated, truncated, info
+            raise ConnectionError("Bridge disconnected during step")
 
         obs = build_observation(raw)
         if obs is None:
-            obs = self._dummy_observation()
+            raise ConnectionError(f"Invalid observation from bridge: {raw.get('error', 'missing obs')}")
         self._last_obs = obs
         self._last_raw_obs = raw
 
@@ -231,12 +229,10 @@ class MinecraftEnv(gym.Env):
             info["skill_done"] = True
 
         # Persist memory.
-        self._record_chat(raw)
+        for chat in raw.get("chat_events", [raw.get("chat_event")]):
+            self._record_chat({"chat_event": chat})
         if terminated:
             self._record_death(raw)
-            self._flush_episode()
-        elif truncated:
-            self._flush_episode()
 
         if self.replay_buffer is not None:
             self._episode_buffer.append(
@@ -249,7 +245,16 @@ class MinecraftEnv(gym.Env):
                 }
             )
 
+        if terminated or truncated:
+            self._flush_episode()
         return obs, reward, terminated, truncated, info
+
+    def hostile_kill_count(self):
+        self._send({"query": "hostile_kills"})
+        reply = self._recv()
+        if not reply or "kills" not in reply:
+            raise ConnectionError("Missing server kill statistics")
+        return int(reply["kills"])
 
     def render(self) -> None:
         if self.render_mode != "human" or self._last_raw_obs is None:
@@ -303,6 +308,8 @@ class MinecraftEnv(gym.Env):
             return action
         name = cmd.get("command", "").lower()
         logger.info("Executing queued command: %s", name)
+        if name == "chat_response":
+            self._reply = cmd["args"]
         if name == "attack_nearest":
             return ACTION_NAMES.index("skill_combat")
         if name == "build_wall":

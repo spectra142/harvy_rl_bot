@@ -39,6 +39,7 @@ function createBot(config, onSpawn, onDeath) {
 
   bot.once("spawn", () => {
     console.log("[bot] spawned");
+    bot.harvyReady = true;
     if (onSpawn) onSpawn(bot);
   });
 
@@ -53,6 +54,7 @@ function createBot(config, onSpawn, onDeath) {
   });
 
   bot.on("end", () => {
+    bot.harvyReady = false;
     console.log("[bot] disconnected");
     if (!isShuttingDown) {
       scheduleReconnect(config, onSpawn, onDeath);

@@ -139,6 +139,7 @@ class KnowledgeBase:
         return dict(row) if row else None
 
     def set_owner(self, uuid: str, name: str) -> None:
+        self._conn.execute("UPDATE players SET owner=0, threat_level=CASE WHEN threat_level='owner' THEN 'neutral' ELSE threat_level END WHERE owner=1 AND uuid != ?", (uuid,))
         self.upsert_player(uuid, name, threat_level="owner", is_owner=True)
 
     def set_threat(self, uuid: str, name: str, threat_level: str) -> None:

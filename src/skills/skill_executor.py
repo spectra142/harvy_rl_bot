@@ -37,6 +37,8 @@ class SkillExecutor:
         skill = self.skills[local_idx]
         if not skill.can_use(obs, raw_obs):
             return False
+        if self.active_skill is not None:
+            self.active_skill.reset()
         self.active_skill = skill
         self.active_index = local_idx
         skill.activate()
@@ -57,7 +59,7 @@ class SkillExecutor:
         info = {"skill": None, "skill_step": 0}
 
         # New skill selection interrupts any active skill.
-        if self.is_skill_action(action_idx):
+        if self.is_skill_action(action_idx) and action_idx != LOW_LEVEL_ACTION_COUNT + self.active_index:
             self.select_skill(action_idx, obs, raw_obs)
 
         if self.active_skill is None:
@@ -71,6 +73,7 @@ class SkillExecutor:
         info.update(skill_info)
 
         if done or skill.step_count >= skill.max_steps:
+            done = True
             self.active_skill.reset()
             self.active_skill = None
             self.active_index = -1

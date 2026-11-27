@@ -5,11 +5,6 @@ import numpy as np
 import gymnasium as gym
 from typing import Dict, Any, Optional
 
-try:
-    import minecraft_data
-except ImportError:
-    minecraft_data = None
-
 # Capacities.
 MAX_ENTITIES = 16
 VOXEL_SHAPE = (11, 11, 7)
@@ -129,14 +124,14 @@ def _encode_inventory(inventory_counts: Dict[str, int]) -> np.ndarray:
 
 def _decode_voxel_grid(b64: str) -> np.ndarray:
     if not b64:
-        return np.zeros(VOXEL_SHAPE, dtype=np.float32)
+        raise ValueError("Missing or malformed voxel grid")
     try:
-        raw = base64.b64decode(b64)
+        raw = base64.b64decode(b64, validate=True)
         # JS sends Uint16 state IDs in (X, Z, Y) order.
         grid = np.frombuffer(raw, dtype=np.uint16).reshape(VOXEL_SHAPE)
         return grid.astype(np.float32)
     except Exception:
-        return np.zeros(VOXEL_SHAPE, dtype=np.float32)
+        raise ValueError("Missing or malformed voxel grid")
 
 
 def build_observation(raw: Dict[str, Any]) -> Optional[Dict[str, np.ndarray]]:
@@ -209,7 +204,7 @@ def get_observation_space() -> gym.spaces.Dict:
                 0.0, 64.0, (MAX_ENTITIES, 1), dtype=np.float32
             ),
             "entity_healths": gym.spaces.Box(
-                0.0, 100.0, (MAX_ENTITIES, 1), dtype=np.float32
+                0.0, np.inf, (MAX_ENTITIES, 1), dtype=np.float32
             ),
             "entity_hostiles": gym.spaces.Box(
                 0.0, 1.0, (MAX_ENTITIES, 1), dtype=np.float32
@@ -218,7 +213,7 @@ def get_observation_space() -> gym.spaces.Dict:
                 -64.0, 64.0, (MAX_ENTITIES, 3), dtype=np.float32
             ),
             "voxel_grid": gym.spaces.Box(
-                0.0, 255.0, VOXEL_SHAPE, dtype=np.float32
+                0.0, 65535.0, VOXEL_SHAPE, dtype=np.float32
             ),
             "env_time_of_day": gym.spaces.Box(0.0, 24000.0, (1,), dtype=np.float32),
             "env_can_see_sky": gym.spaces.Box(0.0, 1.0, (1,), dtype=np.float32),

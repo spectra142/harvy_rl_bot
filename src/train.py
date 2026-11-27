@@ -158,11 +158,14 @@ def main():
     if resume_path:
         logger.info("Resuming from %s", resume_path)
         model = load_agent(resume_path, env, device=device)
+        if model is None:
+            raise FileNotFoundError(resume_path)
 
     if model is None:
         logger.info("Creating new PPO agent")
         model = create_ppo_agent(
             env=env,
+            network=config.get("network"),
             tensorboard_log=str(tb_dir),
             device=device,
             learning_rate=train_cfg.get("learning_rate", 3e-4),
@@ -182,8 +185,6 @@ def main():
     callback = HarvyTrainingCallback(
         checkpoint_dir=str(ckpt_dir),
         checkpoint_freq=checkpoint_freq,
-        knowledge_base=kb,
-        replay_buffer=replay if args.n_envs == 1 else None,
         verbose=1,
     )
 

@@ -27,47 +27,6 @@ const DEFAULT_ACTION = {
   pitch_delta: 0,
 };
 
-const FOOD_NAMES = new Set([
-  "apple",
-  "baked_potato",
-  "beetroot",
-  "beetroot_soup",
-  "bread",
-  "carrot",
-  "chorus_fruit",
-  "cooked_beef",
-  "cooked_chicken",
-  "cooked_cod",
-  "cooked_mutton",
-  "cooked_porkchop",
-  "cooked_rabbit",
-  "cooked_salmon",
-  "cookie",
-  "dried_kelp",
-  "enchanted_golden_apple",
-  "golden_apple",
-  "golden_carrot",
-  "honey_bottle",
-  "melon_slice",
-  "mushroom_stew",
-  "poisonous_potato",
-  "potato",
-  "pufferfish",
-  "pumpkin_pie",
-  "rabbit_stew",
-  "raw_beef",
-  "raw_chicken",
-  "raw_cod",
-  "raw_mutton",
-  "raw_porkchop",
-  "raw_rabbit",
-  "raw_salmon",
-  "rotten_flesh",
-  "suspicious_stew",
-  "sweet_berries",
-  "tropical_fish",
-]);
-
 function releaseAllControls(bot) {
   if (!bot) return;
   bot.setControlState("forward", false);
@@ -79,7 +38,7 @@ function releaseAllControls(bot) {
   bot.setControlState("sprint", false);
 }
 
-function applyAction(bot, action) {
+async function applyAction(bot, action) {
   if (!bot || !bot.entity) return;
 
   const a = { ...DEFAULT_ACTION, ...action };
@@ -110,10 +69,32 @@ function applyAction(bot, action) {
     bot.setQuickBarSlot(a.hotbar);
   }
 
+  if (a.targetPos) {
+    const position = new Vec3(...a.targetPos);
+    const block = bot.blockAt(position);
+    if (!block || bot.entity.position.distanceTo(position) > 5) return;
+    if (a.mine && bot.canDigBlock(block)) {
+      await bot.dig(block).catch(() => {});
+    } else if (a.place_block && block.boundingBox === "empty") {
+      const item = bot.inventory.items().find(item => item.name === a.material);
+      if (!item) return;
+      await bot.equip(item, "hand");
+      for (const face of [new Vec3(0,1,0), new Vec3(1,0,0), new Vec3(-1,0,0),
+                          new Vec3(0,0,1), new Vec3(0,0,-1), new Vec3(0,-1,0)]) {
+        const ref = bot.blockAt(position.minus(face));
+        if (ref?.boundingBox === "block") {
+          await bot.placeBlock(ref, face).catch(() => {});
+          break;
+        }
+      }
+    }
+    return;
+  }
+
   // Single-tick interactions.
   if (a.attack) {
-    const target = nearestAttackableEntity(bot, 4.5);
-    if (target) bot.attack(target);
+    const target = a.targetId == null ? nearestAttackableEntity(bot, 4.5) : bot.entities[a.targetId];
+    if (target && bot.entity.position.distanceTo(target.position) <= 4.5) bot.attack(target);
   }
 
   if (a.mine) {
@@ -143,7 +124,7 @@ function nearestAttackableEntity(bot, maxDistance) {
   let nearestDist = Infinity;
   for (const entity of Object.values(bot.entities)) {
     if (entity === bot.entity) continue;
-    if (!entity.position) continue;
+    if (!entity.position || !require("./constants").HOSTILE_MOBS.has(entity.name)) continue;
     const dist = bot.entity.position.distanceTo(entity.position);
     if (dist < nearestDist && dist <= maxDistance) {
       nearest = entity;
@@ -182,8 +163,12 @@ function placeHeldBlock(bot) {
 
 function eatHeldFood(bot) {
   const held = bot.heldItem;
-  if (!held || !FOOD_NAMES.has(held.name)) return;
-  bot.consume().catch(() => {});
+  if (!held || !bot.registry.foodsByName[held.name]) return;
+  if (bot.harvyConsuming) return;
+  bot.harvyConsuming = true;
+  bot.consume().then(() => bot.emit("harvyFoodConsumed")).catch(() => {}).finally(() => {
+    bot.harvyConsuming = false;
+  });
 }
 
 module.exports = { applyAction, releaseAllControls, DEFAULT_ACTION };

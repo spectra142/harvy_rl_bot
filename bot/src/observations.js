@@ -4,6 +4,7 @@
  * Build the observation payload sent to the Python RL agent.
  */
 
+const Vec3 = require("vec3");
 const {
   VOXEL_XZ,
   VOXEL_Y,
@@ -18,18 +19,21 @@ function buildObservation(bot, rewardSignal, overridden, extras = {}) {
   const yawDeg = (bot.entity.yaw * 180) / Math.PI;
   const pitchDeg = (bot.entity.pitch * 180) / Math.PI;
 
+  const nearbyStates = {};
+  const voxels = buildVoxelGrid(bot, pos, nearbyStates);
   return {
+    block_names: nearbyStates,
     obs: {
       self: buildSelfObservation(bot, pos, yawDeg, pitchDeg),
       nearby_entities: buildNearbyEntities(bot, pos),
-      voxel_grid: buildVoxelGrid(bot, pos),
+      voxel_grid: voxels,
       environment: buildEnvironment(bot, pos),
     },
     reward_signal: rewardSignal,
     terminated: Boolean(rewardSignal.death),
     overridden: Boolean(overridden),
     death_context: extras.deathContext || null,
-    chat_event: extras.chatEvent || null,
+    chat_events: extras.chatEvents || [],
   };
 }
 
@@ -44,6 +48,7 @@ function buildSelfObservation(bot, pos, yawDeg, pitchDeg) {
     pitch: round2(Math.max(-90, Math.min(90, pitchDeg))),
     held_item: heldItem ? heldItem.name : "air",
     inventory_counts: inventoryCounts(bot),
+    hotbar: bot.inventory.slots.slice(36, 45).map(item => item?.name ?? null),
   };
 }
 
@@ -58,6 +63,7 @@ function buildNearbyEntities(bot, pos) {
     const name = (entity.name || entity.username || "unknown").toLowerCase();
     entities.push({
       type: name,
+      id: entity.id,
       distance: round2(dist),
       health: entity.health || 0,
       hostile: HOSTILE_MOBS.has(name) || entity.type === "hostile",
@@ -72,7 +78,7 @@ function buildNearbyEntities(bot, pos) {
   return entities.slice(0, MAX_ENTITIES);
 }
 
-function buildVoxelGrid(bot, pos) {
+function buildVoxelGrid(bot, pos, nearbyStates) {
   const centerX = Math.floor(pos.x);
   const centerY = Math.floor(pos.y);
   const centerZ = Math.floor(pos.z);
@@ -85,11 +91,8 @@ function buildVoxelGrid(bot, pos) {
   for (let dx = -Math.floor(VOXEL_XZ / 2); dx <= Math.floor(VOXEL_XZ / 2); dx++) {
     for (let dz = -Math.floor(VOXEL_XZ / 2); dz <= Math.floor(VOXEL_XZ / 2); dz++) {
       for (let dy = -Math.floor(VOXEL_Y / 2); dy <= Math.floor(VOXEL_Y / 2); dy++) {
-        const block = bot.blockAt({
-          x: centerX + dx,
-          y: centerY + dy,
-          z: centerZ + dz,
-        });
+        const block = bot.blockAt(new Vec3(centerX + dx, centerY + dy, centerZ + dz));
+        if (block) nearbyStates[block.stateId] = block.name;
         grid[idx] = block ? block.stateId || 0 : 0;
         idx++;
       }
@@ -109,20 +112,12 @@ function buildEnvironment(bot, pos) {
 }
 
 function canSeeSky(bot, pos) {
-  const head = bot.blockAt({
-    x: Math.floor(pos.x),
-    y: Math.floor(pos.y) + 1,
-    z: Math.floor(pos.z),
-  });
-  if (!head || head.name === "air") {
-    const above = bot.blockAt({
-      x: Math.floor(pos.x),
-      y: Math.floor(pos.y) + 5,
-      z: Math.floor(pos.z),
-    });
-    return !above || above.name === "air";
+  const top = (bot.game.minY ?? 0) + (bot.game.height ?? 256);
+  for (let y = Math.floor(pos.y) + 1; y < top; y++) {
+    const block = bot.blockAt(new Vec3(Math.floor(pos.x), y, Math.floor(pos.z)));
+    if (!block || block.boundingBox === "block") return false;
   }
-  return false;
+  return true;
 }
 
 function computeDangerLevel(bot, pos) {
@@ -141,7 +136,7 @@ function computeDangerLevel(bot, pos) {
   }
   danger += Math.min(hostileCount, 3) * 0.25;
 
-  const health = bot.health || 20;
+  const health = bot.health ?? 20;
   if (health < 6) danger += 0.3;
   else if (health < 10) danger += 0.15;
 
@@ -152,11 +147,7 @@ function computeDangerLevel(bot, pos) {
 }
 
 function isInLava(bot, pos) {
-  const foot = bot.blockAt({
-    x: Math.floor(pos.x),
-    y: Math.floor(pos.y),
-    z: Math.floor(pos.z),
-  });
+  const foot = bot.blockAt(new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
   return foot && (foot.name === "lava" || foot.name === "flowing_lava");
 }
 

@@ -55,6 +55,7 @@ const rewardState = {
   lastFood: 20,
   cumulativeDamage: 0,
   itemsMined: 0,
+  stoneMined: 0,
   foodEaten: 0,
   hostilesKilled: 0,
   died: false,
@@ -63,7 +64,7 @@ const rewardState = {
 // Async events that need to be reported with the next observation.
 const pendingEvent = {
   deathContext: null,
-  chatEvent: null,
+  chatEvents: [],
 };
 
 function resetRewardState(bot) {
@@ -71,11 +72,12 @@ function resetRewardState(bot) {
   rewardState.lastFood = bot.food || 20;
   rewardState.cumulativeDamage = 0;
   rewardState.itemsMined = 0;
+  rewardState.stoneMined = 0;
   rewardState.foodEaten = 0;
   rewardState.hostilesKilled = 0;
   rewardState.died = false;
   pendingEvent.deathContext = null;
-  pendingEvent.chatEvent = null;
+  pendingEvent.chatEvents.length = 0;
 }
 
 function buildRewardSignal(bot) {
@@ -84,6 +86,7 @@ function buildRewardSignal(bot) {
     alive_tick: 1,
     damage_taken: round2(rewardState.cumulativeDamage),
     item_mined: rewardState.itemsMined,
+    stone_mined: rewardState.stoneMined,
     food_eaten: rewardState.foodEaten,
     hostiles_killed: rewardState.hostilesKilled,
     death: death,
@@ -92,6 +95,7 @@ function buildRewardSignal(bot) {
   // Reset per-tick accumulators.
   rewardState.cumulativeDamage = 0;
   rewardState.itemsMined = 0;
+  rewardState.stoneMined = 0;
   rewardState.foodEaten = 0;
   rewardState.hostilesKilled = 0;
   if (rewardState.died) rewardState.died = false;
@@ -102,16 +106,36 @@ function buildRewardSignal(bot) {
 function buildExtras() {
   const extras = {
     deathContext: pendingEvent.deathContext,
-    chatEvent: pendingEvent.chatEvent,
+    chatEvents: pendingEvent.chatEvents.splice(0),
   };
-  // Chat events are one-shot; death context is kept until Python sees terminated.
-  pendingEvent.chatEvent = null;
+  pendingEvent.deathContext = null;
   return extras;
 }
 
 function onSpawn(bot) {
   resetRewardState(bot);
   releaseAllControls(bot);
+
+  const totals = new Map();
+  let initialized = false;
+  bot.harvyHostileTotal = 0;
+  bot._client.on("statistics", packet => {
+    for (const stat of packet.entries) {
+      const entity = bot.registry.entities[stat.statisticId];
+      if (stat.categoryId === 6 && HOSTILE_MOBS.has(entity?.name)) {
+        totals.set(stat.statisticId, stat.value);
+      }
+    }
+    const count = [...totals.values()].reduce((sum, n) => sum + n, 0);
+    if (initialized) rewardState.hostilesKilled += Math.max(0, count - bot.harvyHostileTotal);
+    bot.harvyHostileTotal = count;
+    initialized = true;
+  });
+  const requestStats = () => bot._client.write("client_command", {actionId: "request_stats"});
+  requestStats();
+  bot.on("entityDead", entity => {
+    if (HOSTILE_MOBS.has(entity.name)) requestStats();
+  });
 
   bot.on("health", () => {
     if (bot.health < rewardState.lastHealth) {
@@ -120,11 +144,12 @@ function onSpawn(bot) {
     rewardState.lastHealth = bot.health;
   });
 
-  bot.on("diggingCompleted", () => {
+  bot.on("diggingCompleted", block => {
+    if (block?.name === "stone") rewardState.stoneMined++;
     rewardState.itemsMined += 1;
   });
 
-  bot.on("eat", () => {
+  bot.on("harvyFoodConsumed", () => {
     rewardState.foodEaten += 1;
   });
 
@@ -144,33 +169,8 @@ function onSpawn(bot) {
     };
   });
 
-  bot.on("entityDead", (entity) => {
-    if (!entity || !entity.position || !bot.entity) return;
-    const dist = bot.entity.position.distanceTo(entity.position);
-    if (dist > 8) return;
-    const name = (entity.name || "").toLowerCase();
-    if (HOSTILE_MOBS.has(name) || entity.type === "hostile") {
-      rewardState.hostilesKilled += 1;
-    }
-  });
-
-  bot.on("message", (jsonMsg) => {
-    const text = jsonMsg.toString();
-    // Best-effort parse for chat events. Mineflayer also has a dedicated
-    // 'chat' event with (username, message); prefer that when available.
-    pendingEvent.chatEvent = {
-      username: null,
-      message: text,
-      position: bot.entity ? [
-        round2(bot.entity.position.x),
-        round2(bot.entity.position.y),
-        round2(bot.entity.position.z),
-      ] : null,
-    };
-  });
-
   bot.on("chat", (username, message) => {
-    pendingEvent.chatEvent = {
+    pendingEvent.chatEvents.push({
       username: username,
       message: message,
       position: bot.entity ? [
@@ -178,7 +178,7 @@ function onSpawn(bot) {
         round2(bot.entity.position.y),
         round2(bot.entity.position.z),
       ] : null,
-    };
+    });
   });
 
   // Observations are sent only in response to Python actions.

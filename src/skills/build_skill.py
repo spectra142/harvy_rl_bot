@@ -18,11 +18,12 @@ from env.action_space import ACTION_NAMES
 class BuildSkill(BaseSkill):
     """Build a small structure from a schematic."""
 
-    def __init__(self, schematic_path: str = "schematics/wall_4x4.json"):
+    def __init__(self, schematic_path: str = None):
         super().__init__("build")
-        self.schematic_path = Path(schematic_path)
+        self.schematic_path = Path(schematic_path) if schematic_path else Path(__file__).resolve().parents[2] / "schematics/wall_4x4.json"
         self.schematic: List[Dict[str, Any]] = []
         self.target_index = 0
+        self.origin = None
         self.max_steps = 200
         self._load_schematic()
 
@@ -46,18 +47,21 @@ class BuildSkill(BaseSkill):
     def reset(self) -> None:
         super().reset()
         self.target_index = 0
+        self.origin = None
 
     def activate(self) -> None:
         super().activate()
         self.target_index = 0
+        self.origin = None
 
     def can_use(self, obs: Dict[str, np.ndarray], raw_obs: Dict[str, Any]) -> bool:
         return len(self.schematic) > 0 and self._has_materials(obs)
 
     def _has_materials(self, obs: Dict[str, np.ndarray]) -> bool:
-        # Rough check: any building block in inventory.
-        inv = obs["inventory"]
-        return float(inv.sum()) > len(self.schematic) * 0.5
+        from env.observation import ITEM_TO_ID
+        material = self.schematic[0]["block"]
+        idx = ITEM_TO_ID.get(material)
+        return idx is not None and obs["inventory"][idx] > 0
 
     def step(
         self, obs: Dict[str, np.ndarray], raw_obs: Dict[str, Any]
@@ -67,30 +71,37 @@ class BuildSkill(BaseSkill):
 
         if self.target_index >= len(self.schematic):
             info["action"] = "done"
-            return self._noop, 0.5, True, info
+            return self._noop, 0.0, True, info
 
         block = self.schematic[self.target_index]
         info["target_block"] = block
-        target_pos = np.array([block["dx"], block["dy"], block["dz"]], dtype=np.float32)
+        position = np.floor(obs["self_position"]).astype(int)
+        if self.origin is None:
+            self.origin = position.copy()
+        target = self.origin + [block["dx"], block["dy"], block["dz"]]
+        target_pos = target - position
+        dx, dy, dz = target_pos
+        if abs(dx) <= 5 and abs(dz) <= 5 and abs(dy) <= 3:
+            state = int(obs["voxel_grid"][dx+5, dz+5, dy+3])
+            if raw_obs.get("block_names", {}).get(str(state)) == block["block"]:
+                self.target_index += 1
+                return self._noop, 0.0, False, info
         dist = float(np.linalg.norm(target_pos))
-
-        if dist > 3.5:
-            info["action"] = "approach"
-            return self._forward, -0.01, False, info
-
         # Face target horizontally.
         yaw_error = self._yaw_error_to_point(obs, target_pos[0], target_pos[2])
         if abs(yaw_error) > 10:
             info["action"] = "face"
-            return self._turn_left_15 if yaw_error < 0 else self._turn_right_15, -0.01, False, info
+            return self._turn_left_15 if yaw_error > 0 else self._turn_right_15, -0.01, False, info
 
-        # Place block.
-        self.target_index += 1
+        if dist > 3.5:
+            info["action"] = "approach"
+            return self._forward, -0.01, False, info
+        info["command"] = {"targetPos": target.tolist(), "material": block["block"]}
         info["action"] = "place"
-        return self._place, 0.2, False, info
+        return self._place, 0.0, False, info
 
     def _yaw_error_to_point(self, obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
-        yaw_to_target = math.degrees(math.atan2(dx, dz))
+        yaw_to_target = math.degrees(math.atan2(-dx, -dz))
         self_yaw = float(obs["self_yaw"][0])
         error = yaw_to_target - self_yaw
         while error > 180:

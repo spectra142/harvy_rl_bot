@@ -27,13 +27,14 @@ class BotConnection {
 
     this.server = net.createServer((socket) => {
       if (this.socket && !this.socket.destroyed) {
-        console.log("[conn] new client; closing old socket");
-        this.socket.destroy();
+        socket.destroy();
+        return;
       }
       console.log(`[conn] python connected from ${socket.remoteAddress}`);
       this.socket = socket;
       socket.setEncoding("utf8");
       let buffer = "";
+      let pending = Promise.resolve();
 
       socket.on("data", (data) => {
         buffer += data;
@@ -41,22 +42,24 @@ class BotConnection {
         buffer = lines.pop();
         for (const line of lines) {
           const trimmed = line.trim();
-          if (trimmed) this.handleMessage(trimmed);
+          if (trimmed) {
+            pending = pending.then(() => {
+              if (!socket.destroyed && this.socket === socket) return this.handleMessage(trimmed, socket);
+            }).catch(() => socket.destroy());
+          }
         }
       });
 
-      socket.on("end", () => {
-        console.log("[conn] python disconnected");
+      socket.on("close", () => {
+        if (this.socket !== socket) return;
         this.socket = null;
+        const bot = this.getBot();
+        if (bot) { releaseAllControls(bot); bot.pathfinder?.setGoal(null); }
       });
-
-      socket.on("error", (err) => {
-        console.error("[conn] socket error:", err.message);
-        this.socket = null;
-      });
+      socket.on("error", () => socket.destroy());
     });
 
-    this.server.listen(this.port, "0.0.0.0", () => {
+    this.server.listen(this.port, process.env.TCP_HOST || "127.0.0.1", () => {
       console.log(`[conn] tcp server listening on port ${this.port}`);
     });
 
@@ -65,7 +68,23 @@ class BotConnection {
     });
   }
 
-  handleMessage(line) {
+  async hostileKills(bot) {
+    return new Promise((resolve, reject) => {
+      const client = bot._client;
+      function receive(packet) {
+        clearTimeout(timer);
+        resolve(bot.harvyHostileTotal);
+      }
+      const timer = setTimeout(() => {
+        client.removeListener("statistics", receive);
+        reject(new Error("Minecraft statistics request timed out"));
+      }, 10000);
+      client.once("statistics", receive);
+      client.write("client_command", {actionId: "request_stats"});
+    });
+  }
+
+  async handleMessage(line, socket) {
     let msg;
     try {
       msg = JSON.parse(line);
@@ -75,14 +94,20 @@ class BotConnection {
     }
 
     const bot = this.getBot();
-    if (!bot || !bot.entity) {
+    if (!bot?.harvyReady || !bot.entity) {
       this.send({ error: "bot_not_ready" });
       return;
     }
 
+    if (msg.query === "hostile_kills") {
+      const kills = await this.hostileKills(bot);
+      if (this.socket === socket) this.send({kills});
+      return;
+    }
     // Reset command.
     if (msg.reset) {
       releaseAllControls(bot);
+      bot.pathfinder?.setGoal(null);
       this.lastSeq = -1;
       this.sendObservation(msg.seq || 0, false);
       return;
@@ -93,17 +118,14 @@ class BotConnection {
 
     // Apply survival layer first.
     const survival = checkSurvival(bot);
-    if (survival.active) {
-      this.sendObservation(seq, true);
-      return;
+    if (!survival.active && msg.action) await applyAction(bot, msg.action);
+    if (msg.chat && !/^[\s/]/.test(msg.chat)) bot.chat(msg.chat);
+    await bot.waitForTicks(1);
+    if (this.socket === socket && !socket.destroyed && this.getBot() === bot) {
+      this.sendObservation(seq, survival.active);
+    } else {
+      socket.destroy();
     }
-
-    // Apply RL action.
-    if (msg.action) {
-      applyAction(bot, msg.action);
-    }
-
-    this.sendObservation(seq, false);
   }
 
   sendObservation(seq, overridden) {
