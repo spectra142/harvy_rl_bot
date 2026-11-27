@@ -1,68 +1,52 @@
 #!/usr/bin/env python3
-"""
-Main training script for the RL Minecraft Bot.
-
-Usage:
-    python src/train.py --config configs/default.yaml --output_dir ./checkpoints
-"""
+"""Training entry point for Harvy RL Bot v2."""
 
 import os
 import sys
 import argparse
 import logging
 from pathlib import Path
-from typing import Optional
 
-import yaml
-import gymnasium as gym
 import torch
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
-from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv
 
-# Add src to path
+# Add src to path for direct execution.
 sys.path.insert(0, str(Path(__file__).parent))
 
+from common.config import load_config
 from env.minecraft_env import MinecraftEnv
-from env.intrinsic_motivation import IntrinsicMotivation
-from env.rnd_curiosity import RNDCuriosity
-from agent.ppo_agent import create_ppo_agent, make_vec_env, linear_schedule, load_agent
-from agent.callbacks import (
-    CurriculumCallback,
-    MetricsLoggerCallback,
-    SkillEvaluationCallback,
-    BenchmarkEvaluationCallback,
-    AuxStateCallback,
-)
-from skills.curriculum import CurriculumManager
-from skills.autonomous_curriculum import AutonomousCurriculum
-
-# Benchmark imports (best-effort)
-try:
-    from eval_benchmarks import BenchmarkSuite
-except ImportError:
-    try:
-        from src.eval_benchmarks import BenchmarkSuite
-    except ImportError:
-        BenchmarkSuite = None  # type: ignore[misc,assignment]
+from agent.ppo_agent import create_ppo_agent, make_vec_env, load_agent
+from agent.callbacks import HarvyTrainingCallback, find_latest_checkpoint
+from memory.knowledge_base import KnowledgeBase
+from memory.experience_replay import ExperienceReplay
+from memory.trust_manager import TrustManager
+from common.command_queue import CommandQueue
 
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train RL Minecraft Bot")
+    parser = argparse.ArgumentParser(description="Train Harvy RL Bot v2")
     parser.add_argument(
-        "--config", type=str, default="configs/default.yaml", help="Path to config file"
+        "--config",
+        type=str,
+        default="configs/default.yaml",
+        help="Path to config YAML",
     )
     parser.add_argument(
         "--output_dir",
         type=str,
         default="./checkpoints",
-        help="Directory to save checkpoints",
+        help="Directory for checkpoints and logs",
+    )
+    parser.add_argument(
+        "--memory_dir",
+        type=str,
+        default="./memory",
+        help="Directory for SQLite memory database",
     )
     parser.add_argument(
         "--total_timesteps",
@@ -71,307 +55,156 @@ def parse_args() -> argparse.Namespace:
         help="Override total training timesteps",
     )
     parser.add_argument(
-        "--device", type=str, default="auto", help="Device to train on (cpu/cuda/auto)"
+        "--device",
+        type=str,
+        default=None,
+        help="Device (cpu/cuda/auto). Overrides config.",
     )
     parser.add_argument(
-        "--resume", type=str, default=None, help="Path to checkpoint to resume from"
+        "--resume",
+        type=str,
+        default="auto",
+        help="Path to checkpoint to resume from, or 'auto' for latest, or 'none'",
     )
     parser.add_argument(
-        "--curriculum_only",
-        action="store_true",
-        help="Only train with curriculum learning",
-    )
-    parser.add_argument(
-        "--autonomous",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Let Harvy pick its own goals and explore (default: True; use --no-autonomous or --guided to disable)",
-    )
-    parser.add_argument(
-        "--guided",
-        dest="autonomous",
-        action="store_false",
-        help="Use the fixed human-defined curriculum instead",
+        "--n_envs",
+        type=int,
+        default=1,
+        help="Number of parallel environments",
     )
     return parser.parse_args()
 
 
-def load_config(config_path: str) -> dict:
-    """Load training configuration from YAML."""
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
-    return config
+def make_env(config: dict, rank: int = 0, kb=None, replay=None, tm=None, cq=None):
+    """Factory for a single MinecraftEnv."""
+    env_cfg = config["environment"]
+    reward_cfg = config.get("rewards", {})
+
+    def _init():
+        env = MinecraftEnv(
+            host=env_cfg.get("host", "localhost"),
+            port=env_cfg.get("port", 9876) + rank,
+            max_episode_steps=env_cfg.get("max_episode_steps", 6000),
+            tcp_timeout=env_cfg.get("tcp_timeout", 30.0),
+            reward_config=reward_cfg,
+            render_mode=env_cfg.get("render_mode", None),
+            knowledge_base=kb,
+            replay_buffer=replay,
+            trust_manager=tm,
+            command_queue=cq,
+        )
+        return env
+
+    return _init
 
 
-def create_env(
-    config: dict,
-    goal: str = "survive_first_night",
-    autonomous: bool = False,
-    goal_generator: Optional[AutonomousCurriculum] = None,
-    intrinsic_motivation: Optional[IntrinsicMotivation] = None,
-    rnd_curiosity: Optional[RNDCuriosity] = None,
-) -> MinecraftEnv:
-    """Create a single Minecraft environment."""
-    env_config = config.get("environment", {})
-    training_config = config.get("training", {})
-    env = MinecraftEnv(
-        host=env_config.get("host", "localhost"),
-        port=env_config.get("port", 9876),
-        max_episode_steps=env_config.get("max_episode_steps", 6000),
-        goal=goal,
-        autonomous=autonomous,
-        goal_generator=goal_generator,
-        intrinsic_motivation=intrinsic_motivation,
-        rnd_curiosity=rnd_curiosity,
-        normalize_observations=training_config.get("normalize_observations", True),
-        frame_stack=training_config.get("frame_stack", 4),
-        noop_bias=training_config.get("noop_bias", 0.01),
-    )
-    env = Monitor(env)
-    return env
+def resolve_resume_path(resume_arg: str, ckpt_dir: Path) -> str | None:
+    if resume_arg == "none":
+        return None
+    if resume_arg == "auto":
+        latest = find_latest_checkpoint(str(ckpt_dir))
+        return latest
+    return resume_arg
 
 
-def train(args: argparse.Namespace) -> None:
-    """Main training function."""
-    # Load configuration
+def main():
+    args = parse_args()
     config = load_config(args.config)
-    logger.info(f"Loaded config from {args.config}")
 
-    # Override config with CLI args
-    total_timesteps = args.total_timesteps or config["training"]["total_timesteps"]
-    device = (
-        args.device
-        if args.device != "auto"
-        else config["training"].get("device", "cpu")
-    )
-
-    # Create output directories
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     log_dir = output_dir / "logs"
     log_dir.mkdir(exist_ok=True)
     tb_dir = log_dir / "tensorboard"
     tb_dir.mkdir(exist_ok=True)
+    ckpt_dir = output_dir / "checkpoints"
+    ckpt_dir.mkdir(exist_ok=True)
 
-    # Autonomous mode: Harvy picks its own goals and gets curiosity rewards
-    if args.autonomous:
-        logger.info("AUTONOMOUS MODE: Harvy will pick its own goals and explore")
-        goal_generator = AutonomousCurriculum()
-        intrinsic_motivation = IntrinsicMotivation()
+    memory_dir = Path(args.memory_dir)
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    db_path = str(memory_dir / "harvy_memory.db")
 
-        # Initialize RND curiosity module if enabled in config
-        rnd_config = config.get("rnd_curiosity", {})
-        rnd: Optional[RNDCuriosity] = None
-        if rnd_config.get("enabled", True):
-            device = (
-                args.device
-                if args.device != "auto"
-                else config["training"].get("device", "cpu")
-            )
-            rnd = RNDCuriosity(
-                reward_scale=rnd_config.get("reward_scale", 1.0),
-                learning_rate=rnd_config.get("learning_rate", 1e-4),
-                update_interval=rnd_config.get("update_interval", 1),
-                device=device,
-            )
-            logger.info(
-                "RND curiosity enabled: scale=%.3f, lr=%.1e, update_interval=%d",
-                rnd_config.get("reward_scale", 1.0),
-                rnd_config.get("learning_rate", 1e-4),
-                rnd_config.get("update_interval", 1),
-            )
-        else:
-            logger.info("RND curiosity disabled by config")
+    kb = KnowledgeBase(db_path)
+    replay = ExperienceReplay(db_path)
+    tm = TrustManager(kb)
+    cq = CommandQueue(db_path)
 
-        env = create_env(
-            config,
-            autonomous=True,
-            goal_generator=goal_generator,
-            intrinsic_motivation=intrinsic_motivation,
-            rnd_curiosity=rnd,
-        )
+    owner_cfg = config.get("owner", {})
+    owner_name = owner_cfg.get("name", "")
+    owner_uuid = owner_cfg.get("uuid", "")
+    if owner_name:
+        tm.set_owner(owner_uuid or owner_name, owner_name)
+        logger.info("Owner set to %s", owner_name)
+
+    train_cfg = config["training"]
+    total_timesteps = args.total_timesteps or train_cfg["total_timesteps"]
+    device = args.device or train_cfg.get("device", "auto")
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    logger.info("Creating %d environment(s)", args.n_envs)
+    if args.n_envs == 1:
+        env = make_env(config, 0, kb=kb, replay=replay, tm=tm, cq=cq)()
     else:
-        # Fixed human-defined curriculum
-        curriculum = CurriculumManager(
-            auto_advance=config["curriculum"].get("auto_advance", True),
-            advance_after_n_successes=config["curriculum"].get(
-                "advance_after_n_successes", 5
-            ),
+        # Note: shared KB across SubprocVecEnv is not thread-safe; for now only
+        # single-env training persists memory per run. Multi-env is future work.
+        env = make_vec_env(
+            [make_env(config, i) for i in range(args.n_envs)],
+            n_envs=args.n_envs,
         )
-        initial_goal = curriculum.current_stage.goal
-        logger.info(f"Starting with goal: {initial_goal}")
-        env = create_env(config, goal=initial_goal)
 
-    # Resume from checkpoint if specified
+    resume_path = resolve_resume_path(args.resume, ckpt_dir)
     model = None
-    if args.resume:
-        logger.info(f"Resuming from checkpoint: {args.resume}")
-        model = load_agent(args.resume, env, device=device)
-        # Restore auxiliary state saved alongside the checkpoint
-        # (observation normalizer stats, RND predictor) so the observation
-        # and intrinsic-reward distributions don't silently shift.
-        prefix = args.resume[:-4] if args.resume.endswith(".zip") else args.resume
-        raw_env = getattr(env, "unwrapped", env)
-        if hasattr(raw_env, "load_aux_state"):
-            raw_env.load_aux_state(prefix)
-        if args.autonomous:
-            auto_state_path = output_dir / "harvy_autonomous_state.json"
-            if auto_state_path.exists():
-                goal_generator.load_progress(str(auto_state_path))
-                logger.info(f"Restored autonomous goal state from {auto_state_path}")
+    if resume_path:
+        logger.info("Resuming from %s", resume_path)
+        model = load_agent(resume_path, env, device=device)
 
     if model is None:
-        # Create new agent
         logger.info("Creating new PPO agent")
-        lr_config = config["training"].get("learning_rate", {})
-        lr = lr_config.get("initial", 3e-4)
-        if lr_config.get("schedule", "constant") == "linear":
-            lr = linear_schedule(lr)
-
         model = create_ppo_agent(
             env=env,
             tensorboard_log=str(tb_dir),
             device=device,
-            learning_rate=lr,
-            n_steps=config["training"].get("n_steps", 2048),
-            batch_size=config["training"].get("batch_size", 64),
-            n_epochs=config["training"].get("n_epochs", 10),
-            gamma=config["training"].get("gamma", 0.99),
-            gae_lambda=config["training"].get("gae_lambda", 0.95),
-            clip_range=config["training"].get("clip_range", 0.2),
-            ent_coef=config["training"].get("ent_coef", 0.01),
-            verbose=config["training"].get("verbose", 1),
+            learning_rate=train_cfg.get("learning_rate", 3e-4),
+            n_steps=train_cfg.get("n_steps", 2048),
+            batch_size=train_cfg.get("batch_size", 64),
+            n_epochs=train_cfg.get("n_epochs", 4),
+            gamma=train_cfg.get("gamma", 0.99),
+            gae_lambda=train_cfg.get("gae_lambda", 0.95),
+            clip_range=train_cfg.get("clip_range", 0.2),
+            ent_coef=train_cfg.get("ent_coef", 0.01),
+            vf_coef=train_cfg.get("vf_coef", 0.5),
+            max_grad_norm=train_cfg.get("max_grad_norm", 0.5),
+            verbose=train_cfg.get("verbose", 1),
         )
 
-    # Setup callbacks
-    callbacks = []
-
-    # Checkpoint callback -- save every N steps (PPO weights + aux state)
-    checkpoint_freq = config["callbacks"].get("checkpoint_freq", 100000)
-    callbacks.append(
-        CheckpointCallback(
-            save_freq=checkpoint_freq,
-            save_path=str(output_dir / "checkpoints"),
-            name_prefix="harvy",
-        )
-    )
-    callbacks.append(
-        AuxStateCallback(
-            save_freq=checkpoint_freq,
-            save_path_prefix=str(output_dir / "checkpoints" / "harvy"),
-        )
+    checkpoint_freq = train_cfg.get("checkpoint_freq", 100_000)
+    callback = HarvyTrainingCallback(
+        checkpoint_dir=str(ckpt_dir),
+        checkpoint_freq=checkpoint_freq,
+        knowledge_base=kb,
+        replay_buffer=replay if args.n_envs == 1 else None,
+        verbose=1,
     )
 
-    # Metrics logger
-    callbacks.append(
-        MetricsLoggerCallback(
-            log_file=str(log_dir / "metrics.json"),
-            log_freq=config["callbacks"].get("log_freq", 1000),
-        )
-    )
-
-    # Curriculum callback (only in guided mode) -- drives the shared manager
-    if not args.autonomous and config["curriculum"].get("enabled", True):
-        callbacks.append(
-            CurriculumCallback(
-                curriculum_manager=curriculum,
-                switch_threshold=config["curriculum"].get("switch_threshold", 0.7),
-            )
-        )
-
-    # Skill evaluation callback. NOTE: the eval env shares the bot's single
-    # TCP socket -- with multiple envs per bot this steals the connection
-    # from the training env. Keep eval_freq unset unless you run a second
-    # bot instance on a separate TCP port.
-    eval_env = None
-    benchmark_eval_env = None
-    if config["callbacks"].get("eval_freq", None):
-        eval_env = create_env(config, goal="survive")
-        callbacks.append(
-            SkillEvaluationCallback(
-                eval_env=eval_env,
-                eval_freq=config["callbacks"]["eval_freq"],
-                n_eval_episodes=config["callbacks"].get("n_eval_episodes", 10),
-                skills=["survival", "combat", "gathering"],
-            )
-        )
-
-    # Benchmark evaluation callback (same single-socket caveat as above)
-    benchmark_cfg = config.get("benchmarks", {})
-    if benchmark_cfg.get("enabled", False) and BenchmarkSuite is not None:
-        logger.info("Benchmark suite enabled – will evaluate %d skill benchmarks", 7)
-        benchmark_suite = BenchmarkSuite(output_dir=str(output_dir / "benchmarks"))
-        # Create a dedicated eval env for benchmarks
-        benchmark_eval_env = create_env(config, goal="survive_first_night")
-        callbacks.append(
-            BenchmarkEvaluationCallback(
-                eval_env=benchmark_eval_env,
-                benchmark_suite=benchmark_suite,
-                eval_freq=benchmark_cfg.get("eval_freq", 50000),
-                n_eval_episodes=benchmark_cfg.get("n_eval_episodes", 3),
-                save_best=benchmark_cfg.get("save_best", True),
-            )
-        )
-    elif benchmark_cfg.get("enabled", False):
-        logger.warning(
-            "Benchmarks enabled in config but eval_benchmarks module not found"
-        )
-
-    # Training loop
-    logger.info(f"Starting training for {total_timesteps} timesteps")
-    logger.info(f"Device: {device}")
-    if args.autonomous:
-        logger.info("Harvy is choosing its own goals each episode")
-    else:
-        logger.info(f"Curriculum stage: {curriculum.current_stage.name}")
-
-    training_error: Optional[BaseException] = None
     try:
         model.learn(
             total_timesteps=total_timesteps,
-            callback=callbacks,
+            callback=callback,
             progress_bar=True,
+            reset_num_timesteps=False if resume_path else True,
         )
     except KeyboardInterrupt:
         logger.info("Training interrupted by user")
-    except Exception as e:
-        training_error = e
-        logger.error(f"Training FAILED: {e}", exc_info=True)
     finally:
-        # Save final model + auxiliary state (normalizer stats, RND
-        # predictor) so a later --resume keeps identical distributions.
-        final_path = output_dir / "final_model.zip"
+        final_path = ckpt_dir / "final_model.zip"
         model.save(str(final_path))
-        logger.info(f"Saved final model to {final_path}")
-        raw_env = getattr(env, "unwrapped", env)
-        if hasattr(raw_env, "save_aux_state"):
-            raw_env.save_aux_state(str(output_dir / "final_model"))
-
-        # Save curriculum / autonomous goal state
-        if args.autonomous:
-            progress_path = output_dir / "harvy_autonomous_state.json"
-            goal_generator.save_progress(str(progress_path))
-            logger.info(f"Saved autonomous goal state to {progress_path}")
-        else:
-            curriculum_path = output_dir / "curriculum_state.yaml"
-            curriculum.to_yaml(str(curriculum_path))
-            logger.info(f"Saved curriculum state to {curriculum_path}")
-
+        logger.info("Saved final model to %s", final_path)
         env.close()
-        # Eval envs hold their own sockets -- close them too.
-        if eval_env is not None:
-            eval_env.close()
-        if benchmark_eval_env is not None:
-            benchmark_eval_env.close()
-
-    if training_error is not None:
-        # Don't mask a failed run behind a clean exit code.
-        sys.exit(1)
-
-
-def main():
-    args = parse_args()
-    train(args)
+        kb.close()
+        replay.close()
+        cq.close()
+        # TrustManager shares the KB connection; no separate close needed.
 
 
 if __name__ == "__main__":

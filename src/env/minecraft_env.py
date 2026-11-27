@@ -1,35 +1,26 @@
-"""Minecraft Gymnasium Environment -- bridges Python RL to Mineflayer bot."""
+"""Gymnasium environment bridging Python RL to the Mineflayer bot."""
 
 import gymnasium as gym
-from gymnasium import spaces
-import numpy as np
 import socket
 import json
-import base64
-import threading
-import time
 import logging
+import numpy as np
 from typing import Optional, Tuple, Dict, Any
 
-from .observation import (
-    build_observation,
-    get_observation_space,
-    goal_to_id,
-    INVENTORY_SIZE,
-)
+from .observation import build_observation, get_observation_space, MAX_ENTITIES, VOXEL_SHAPE
+from .action_space import action_index_to_command, get_action_space, is_skill_action, LOW_LEVEL_ACTION_COUNT, ACTION_NAMES
 from .rewards import RewardCalculator
-from .intrinsic_motivation import IntrinsicMotivation
-from .rnd_curiosity import RNDCuriosity
-from .actions import action_name_to_json, get_action_space, ACTION_COUNT
-from .observation_normalizer import ObservationNormalizer
-from .frame_stack import FrameStack
-from .knowledge_base import MinecraftKnowledgeBase
+from skills.skill_executor import SkillExecutor
+from skills.combat_skill import CombatSkill
+from skills.build_skill import BuildSkill
+from skills.gather_skill import GatherSkill
+from skills.flee_skill import FleeSkill
 
 logger = logging.getLogger(__name__)
 
 
 class MinecraftEnv(gym.Env):
-    """Gymnasium environment for Minecraft RL training."""
+    """Low-level Minecraft RL environment."""
 
     metadata = {"render_modes": ["human"], "render_fps": 20}
 
@@ -38,463 +29,305 @@ class MinecraftEnv(gym.Env):
         host: str = "localhost",
         port: int = 9876,
         max_episode_steps: int = 6000,
-        skill_module: str = "survival",
-        goal: str = "survive_first_night",
+        tcp_timeout: float = 30.0,
+        reward_config: Optional[Dict[str, Any]] = None,
         render_mode: Optional[str] = None,
-        autonomous: bool = False,
-        goal_generator: Optional[Any] = None,
-        intrinsic_motivation: Optional[IntrinsicMotivation] = None,
-        rnd_curiosity: Optional[RNDCuriosity] = None,
-        normalize_observations: bool = True,
-        frame_stack: int = 4,
-        noop_bias: float = 0.01,
+        knowledge_base: Any = None,
+        replay_buffer: Any = None,
+        trust_manager: Any = None,
+        command_queue: Any = None,
     ):
         super().__init__()
         self.host = host
         self.port = port
         self.max_episode_steps = max_episode_steps
-        self.skill_module = skill_module
-        self.goal = goal
+        self.tcp_timeout = tcp_timeout
         self.render_mode = render_mode
-        self.autonomous = autonomous
-        self.goal_generator = goal_generator
-        self.intrinsic_motivation = intrinsic_motivation or IntrinsicMotivation()
-        self.rnd_curiosity = rnd_curiosity
-        self.normalize_observations = normalize_observations
-        self.frame_stack_n = frame_stack
+        self.knowledge_base = knowledge_base
+        self.replay_buffer = replay_buffer
+        self.trust_manager = trust_manager
+        self.command_queue = command_queue
 
         self.action_space = get_action_space()
         self.observation_space = get_observation_space()
 
-        # Initialize frame stack first so the observation space reflects it.
-        self.frame_stacker: Optional[FrameStack] = None
-        if self.frame_stack_n > 1:
-            self.frame_stacker = FrameStack(
-                self.observation_space, n_frames=self.frame_stack_n
-            )
-            # Update the voxel observation space to include the temporal stack.
-            self.observation_space.spaces["voxel_grid"] = spaces.Box(
-                0.0, 255.0, (self.frame_stack_n, 11, 11, 7), dtype=np.float32
-            )
+        reward_config = reward_config or {}
+        self.reward_calculator = RewardCalculator(**reward_config)
 
-        # Knowledge base for reward shaping and skill planning.
-        self.knowledge_base = MinecraftKnowledgeBase()
-
-        self.reward_calculator = RewardCalculator(
-            skill_module,
-            noop_bias=noop_bias,
-            knowledge_base=self.knowledge_base,
-            goal=goal,
-        )
         self.sock: Optional[socket.socket] = None
-        self._recv_buffer = b""
-        self._send_lock = threading.Lock()
         self.current_step = 0
         self.episode_reward = 0.0
-        self._last_raw_obs: Optional[dict] = None
+        self._last_obs: Optional[Dict[str, np.ndarray]] = None
+        self._last_raw_obs: Optional[Dict[str, Any]] = None
+        self._last_info: Optional[Dict[str, Any]] = None
+        self._recv_buffer = b""
+        self._recv_queue: list = []
+        self._episode_buffer: list = []
 
-        # Initialize observation normalizer after the space has been finalised.
-        self.normalizer: Optional[ObservationNormalizer] = None
-        if self.normalize_observations:
-            self.normalizer = ObservationNormalizer(self.observation_space)
+        # Skill framework.
+        self.skill_executor = SkillExecutor([CombatSkill(), BuildSkill(), GatherSkill(), FleeSkill()])
 
+    # ------------------------------------------------------------------
+    # Connection helpers
+    # ------------------------------------------------------------------
     def _connect(self) -> None:
-        """Establish TCP connection to Mineflayer bot with retry."""
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+        if self.sock is not None:
+            return
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(self.tcp_timeout)
+        try:
+            sock.connect((self.host, self.port))
+            logger.info("Connected to bot at %s:%s", self.host, self.port)
+            self.sock = sock
+        except OSError as e:
+            sock.close()
             self.sock = None
-        max_retries = 3
-        backoff = 1.0
-        for attempt in range(max_retries):
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(30.0)
-            try:
-                self.sock.connect((self.host, self.port))
-                self._recv_buffer = b""
-                logger.info(
-                    f"Connected to bot at {self.host}:{self.port} (attempt {attempt + 1})"
-                )
-                return
-            except (ConnectionRefusedError, socket.timeout) as e:
-                if attempt < max_retries - 1:
-                    logger.warning(
-                        f"Connection attempt {attempt + 1} failed, retrying in {backoff}s..."
-                    )
-                    time.sleep(backoff)
-                    backoff *= 2
-                else:
-                    logger.error(
-                        f"Failed to connect to bot after {max_retries} attempts: {e}"
-                    )
-                    raise
+            logger.error("Failed to connect to bot: %s", e)
+            raise
 
     def _mark_socket_dead(self) -> None:
-        """Tear down the current socket so the next reset() reconnects.
-
-        Called whenever a send/receive fails. We never try to resurrect a
-        half-open TCP connection -- a clean reconnect is the only recovery
-        that keeps the strict request/response protocol aligned.
-        """
-        if self.sock is not None:
+        sock, self.sock = self.sock, None
+        self._recv_buffer = ""
+        self._recv_queue.clear()
+        if sock is not None:
             try:
-                self.sock.close()
+                sock.close()
             except OSError:
                 pass
-            self.sock = None
-        self._recv_buffer = b""
 
-    def _send_action(self, action_idx: int) -> None:
-        """Send action command to bot."""
+    def _send(self, payload: Dict[str, Any]) -> None:
         if not self.sock:
             return
         try:
-            cmd = action_name_to_json(action_idx)
-            msg = json.dumps(cmd) + "\n"
-            with self._send_lock:
-                self.sock.sendall(msg.encode("utf-8"))
+            msg = json.dumps(payload) + "\n"
+            self.sock.sendall(msg.encode("utf-8"))
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
-            logger.error(f"Failed to send action: {e}")
+            logger.error("Failed to send: %s", e)
             self._mark_socket_dead()
 
-    def _receive_observation(self) -> Optional[dict]:
-        """Receive one observation from the bot.
-
-        The bot speaks a strict request/response protocol: exactly one
-        observation per action/reset we send. Any extra lines in the buffer
-        (e.g. left over from a reconnect) are drained and the freshest one
-        wins, so the agent never acts on stale state.
-        """
+    def _recv(self) -> Optional[Dict[str, Any]]:
         if not self.sock:
             return None
+
+        # Drain any complete messages already queued.
+        while self._recv_queue:
+            payload = self._recv_queue.pop(0)
+            if payload is not None:
+                return payload
+
         try:
             while True:
-                data = self.sock.recv(65536)
+                data = self.sock.recv(8192)
                 if not data:
-                    # Orderly shutdown from the bot side.
                     self._mark_socket_dead()
                     return None
                 self._recv_buffer += data
-                if b"\n" in self._recv_buffer:
-                    lines = self._recv_buffer.split(b"\n")
-                    self._recv_buffer = lines.pop()
-                    latest = None
-                    for line in lines:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            latest = json.loads(line.decode("utf-8", errors="replace"))
-                        except json.JSONDecodeError:
-                            continue
-                    if latest is not None:
-                        return latest
+                while b"\n" in self._recv_buffer:
+                    line, self._recv_buffer = self._recv_buffer.split(b"\n", 1)
+                    try:
+                        payload = json.loads(line.decode("utf-8", errors="replace"))
+                        self._recv_queue.append(payload)
+                    except json.JSONDecodeError:
+                        continue
+                if self._recv_queue:
+                    return self._recv_queue.pop(0)
         except (socket.timeout, ConnectionResetError, OSError) as e:
-            logger.error(f"Failed to receive observation: {e}")
+            logger.error("Failed to receive: %s", e)
             self._mark_socket_dead()
             return None
 
+    # ------------------------------------------------------------------
+    # Gymnasium API
+    # ------------------------------------------------------------------
     def reset(
         self,
         seed: Optional[int] = None,
-        options: Optional[dict] = None,
-    ) -> Tuple[dict, dict]:
-        """Reset environment -- starts new episode."""
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
         super().reset(seed=seed)
-
+        options = options or {}
+        self.reward_calculator.reset()
         self.current_step = 0
         self.episode_reward = 0.0
+        self._episode_buffer = []
+        self.skill_executor.reset()
 
-        # Reuse the socket across episodes. The bot accepts exactly one
-        # Python client and rejects extras, so a close+reconnect per episode
-        # can race the server's disconnect handling and get our fresh
-        # connection destroyed. Only reconnect when the socket is actually
-        # dead (first reset, or after a connection loss).
         if self.sock is None:
-            try:
-                self._connect()
-            except Exception:
-                # Return dummy observation if bot not available
-                obs = self._dummy_observation()
-                # Prime reward baselines even on the dummy path so the first
-                # real episode after a bot outage doesn't see a phantom delta.
-                self.reward_calculator.reset(obs)
-                if self.frame_stacker is not None:
-                    obs = self.frame_stacker.reset(obs)
-                if self.normalizer is not None:
-                    self.normalizer.update(obs)
-                    obs = self.normalizer.normalize(obs)
-                info = {
-                    "goal": self.goal,
-                    "health": 20.0,
-                    "food": 20.0,
-                    "position": [0.0, 64.0, 0.0],
-                    "held_item": "",
-                    "inventory_counts": {},
-                }
-                return obs, info
+            self._connect()
 
-        # Pick goal: autonomous generator, explicit option, or fixed default
-        if self.autonomous and self.goal_generator is not None:
-            # Initial selection (will be refined after we receive state)
-            goal = self.goal_generator.select_goal()
-        elif options and "goal" in options:
-            goal = options["goal"]
-        else:
-            goal = self.goal
-        self.goal = goal
-        self.reward_calculator.set_goal(goal)
+        # Tell the bot to reset control state.
+        self._send({"reset": True, "seq": 0})
+        raw = self._recv()
 
-        reset_cmd = {"action": "reset", "goal": goal}
-        try:
-            with self._send_lock:
-                self.sock.sendall((json.dumps(reset_cmd) + "\n").encode("utf-8"))
-        except OSError:
-            self._mark_socket_dead()
+        if raw is None:
+            raise ConnectionError(f"No response from bot at {self.host}:{self.port}")
 
-        # Wait for first observation
-        raw_obs = self._receive_observation()
-
-        # If autonomous, re-select goal using actual game state
-        if self.autonomous and self.goal_generator is not None and raw_obs:
-            state = {
-                "inventory": raw_obs.get("self", {}).get("inventory_counts", {}),
-                "health": raw_obs.get("self", {}).get("health", 20.0),
-                "food": raw_obs.get("self", {}).get("food", 20.0),
-                "time_of_day": raw_obs.get("environment", {}).get("time_of_day", 6000),
-                "danger_level": raw_obs.get("environment", {}).get("danger_level", 0.0),
-                "nearby_hostiles": sum(
-                    1 for e in raw_obs.get("nearby_entities", []) if e.get("hostile")
-                ),
-                "position": raw_obs.get("self", {}).get("position", [0, 64, 0]),
-                "held_item": raw_obs.get("self", {}).get("held_item", ""),
-            }
-            new_goal = self.goal_generator.select_goal(state)
-            if new_goal != self.goal:
-                self.goal = new_goal
-                self.reward_calculator.set_goal(new_goal)
-                # Update the goal WITHOUT a second world reset (avoids
-                # killing/respawning the bot twice per episode).
-                goal_cmd = {"action": "set_goal", "goal": new_goal}
-                try:
-                    with self._send_lock:
-                        self.sock.sendall((json.dumps(goal_cmd) + "\n").encode("utf-8"))
-                except OSError:
-                    self._mark_socket_dead()
-                # Receive fresh observation for the new goal
-                raw_obs = self._receive_observation()
-
-        if raw_obs:
-            obs = build_observation(raw_obs)
-            self._last_raw_obs = raw_obs
-        else:
+        obs = build_observation(raw)
+        if obs is None:
             obs = self._dummy_observation()
-
-        # Prime reward baselines from the actual starting state so items the
-        # bot carries across episodes don't grant a spurious inventory jackpot.
-        self.reward_calculator.reset(obs)
-
-        # Apply frame stacking first, then normalization (normalizer stats match stacked shapes).
-        if self.frame_stacker is not None:
-            obs = self.frame_stacker.reset(obs)
-        if self.normalizer is not None:
-            self.normalizer.update(obs)
-            obs = self.normalizer.normalize(obs)
-
-        self_data = raw_obs.get("self", {}) if raw_obs else {}
-        info = {
-            "goal": self.goal,
-            "health": self_data.get("health", 20.0),
-            "food": self_data.get("food", 20.0),
-            "position": list(self_data.get("position", [0.0, 64.0, 0.0])),
-            "held_item": self_data.get("held_item", ""),
-            "inventory_counts": dict(self_data.get("inventory_counts", {})),
-        }
+        self._last_obs = obs
+        self._last_raw_obs = raw
+        info = self._build_info(raw)
         return obs, info
 
-    def step(self, action: int) -> Tuple[dict, float, bool, bool, dict]:
-        """Execute one step in the environment."""
+    def step(
+        self, action: int
+    ) -> Tuple[Dict[str, np.ndarray], float, bool, bool, Dict[str, Any]]:
         self.current_step += 1
+        action = int(np.clip(action, 0, self.action_space.n - 1))
 
-        # Send action to bot
-        action = int(np.clip(action, 0, ACTION_COUNT - 1))
-        self._send_action(action)
+        # Allow trusted queued commands to override the RL action for one step.
+        action = self._poll_command(action)
 
-        # Receive next observation
-        raw_obs = self._receive_observation()
+        # Resolve high-level skill actions to low-level commands.
+        low_action = action
+        skill_reward = 0.0
+        skill_done = False
+        skill_info: Dict[str, Any] = {}
+        if self.skill_executor.is_skill_action(action) or self.skill_executor.active_skill:
+            if self._last_obs is not None and self._last_raw_obs is not None:
+                low_action, skill_reward, skill_done, skill_info = self.skill_executor.step(
+                    action, self._last_obs, self._last_raw_obs
+                )
 
-        if raw_obs is None:
-            # Connection lost -- end episode. The socket is already marked
-            # dead, so the next reset() reconnects transparently.
+        if self.sock:
+            self._send({"action": action_index_to_command(low_action), "seq": self.current_step})
+            raw = self._recv()
+        else:
+            raw = None
+
+        if raw is None:
             obs = self._dummy_observation()
-            if self.frame_stacker is not None:
-                obs = self.frame_stacker.step(obs)
-            if self.normalizer is not None:
-                self.normalizer.update(obs)
-                obs = self.normalizer.normalize(obs)
-            reward = -100.0
+            reward = -1.0
             terminated = True
             truncated = False
             info = {"connection_lost": True, "termination_reason": "connection_lost"}
             return obs, reward, terminated, truncated, info
 
-        self._last_raw_obs = raw_obs
-        obs = build_observation(raw_obs)
+        obs = build_observation(raw)
+        if obs is None:
+            obs = self._dummy_observation()
+        self._last_obs = obs
+        self._last_raw_obs = raw
 
-        # Compute reward / termination using the raw (pre-normalization) observation.
-        reward_signal = raw_obs.get("reward_signal", {})
-        danger_level = float(obs.get("env_danger_level", [0.0])[0])
-        extrinsic_reward = self.reward_calculator.compute(
-            obs, reward_signal, action, danger_level
-        )
-
-        # Add intrinsic curiosity reward (count-based exploration)
-        intrinsic_reward = self.intrinsic_motivation.compute(obs)
-
-        # Add RND intrinsic reward (novelty-based exploration)
-        rnd_reward = 0.0
-        if self.rnd_curiosity is not None:
-            rnd_reward = self.rnd_curiosity.compute(obs)
-
-        reward = extrinsic_reward + intrinsic_reward + rnd_reward
+        reward_signal = raw.get("reward_signal", {})
+        reward = self.reward_calculator.compute(obs, reward_signal) + skill_reward
         self.episode_reward += reward
 
-        # Check termination using raw health from the bot. The death penalty
-        # itself is applied once inside RewardCalculator via the death signal.
-        terminated = False
-        termination_reason = None
-        health = raw_obs.get("self", {}).get("health", 20.0)
-        if health <= 0:
-            terminated = True
-            termination_reason = "death"
-
+        terminated = raw.get("terminated", False)
         truncated = self.current_step >= self.max_episode_steps
-        if truncated:
-            termination_reason = "timeout"
 
-        # If the episode ended, tell the autonomous goal generator how it went
-        if (
-            self.autonomous
-            and self.goal_generator is not None
-            and (terminated or truncated)
-        ):
-            success = not terminated  # Surviving the full episode = success
-            self.goal_generator.record_episode(
-                self.goal, success, reward=self.episode_reward
+        info = self._build_info(raw)
+        info["step"] = self.current_step
+        info["episode_reward"] = self.episode_reward
+        info["reward_signal"] = reward_signal
+        info["termination_reason"] = (
+            "death" if terminated else ("timeout" if truncated else None)
+        )
+        info["skill_info"] = skill_info
+        info["hostiles_killed"] = reward_signal.get("hostiles_killed", 0)
+        if skill_done:
+            info["skill_done"] = True
+
+        # Persist memory.
+        self._record_chat(raw)
+        if terminated:
+            self._record_death(raw)
+            self._flush_episode()
+        elif truncated:
+            self._flush_episode()
+
+        if self.replay_buffer is not None:
+            self._episode_buffer.append(
+                {
+                    "step": self.current_step,
+                    "action": action,
+                    "reward": reward,
+                    "health": float(obs["self_health"][0]),
+                    "position": [float(x) for x in obs["self_position"]],
+                }
             )
-
-        self_data = raw_obs.get("self", {})
-        episode_stats = raw_obs.get("episode_stats", {})
-        info = {
-            "step": self.current_step,
-            "episode_reward": self.episode_reward,
-            "health": health,
-            "food": self_data.get("food", 20.0),
-            "goal": self.goal,
-            "intrinsic_reward": intrinsic_reward,
-            "extrinsic_reward": extrinsic_reward,
-            "rnd_reward": rnd_reward,
-            "termination_reason": termination_reason,
-            "position": list(self_data.get("position", [0.0, 64.0, 0.0])),
-            "held_item": self_data.get("held_item", ""),
-            "inventory_counts": dict(self_data.get("inventory_counts", {})),
-            # Episode-level stats reported by the bot (benchmarks/eval use these)
-            "mobs_killed": episode_stats.get("mobsKilled", 0),
-            "players_killed": episode_stats.get("playersKilled", 0),
-            "blocks_mined": episode_stats.get("blocksMined", 0),
-            "blocks_placed": episode_stats.get("blocksPlaced", 0),
-            "items_crafted": episode_stats.get("itemsCrafted", 0),
-            "resources_collected": episode_stats.get("resourcesCollected", 0),
-            "pickaxe_crafted": bool(episode_stats.get("pickaxeCrafted", False)),
-            "deaths": episode_stats.get("deaths", 0),
-            # Honest action accounting (survival layer may have overridden)
-            "executed_action": raw_obs.get("executed_action"),
-            "action_overridden": bool(raw_obs.get("action_overridden", False)),
-        }
-
-        # Apply frame stacking and normalization AFTER reward computation.
-        if self.frame_stacker is not None:
-            obs = self.frame_stacker.step(obs)
-        if self.normalizer is not None:
-            self.normalizer.update(obs)
-            obs = self.normalizer.normalize(obs)
 
         return obs, reward, terminated, truncated, info
 
     def render(self) -> None:
-        """Render environment state (no-op for headless)."""
-        if self._last_raw_obs is None:
+        if self.render_mode != "human" or self._last_raw_obs is None:
             return
-        if self.render_mode == "human":
-            logger.info(
-                f"Step {self.current_step} | "
-                f"Health: {self._last_raw_obs.get('self', {}).get('health', 0):.1f} | "
-                f"Reward: {self.episode_reward:.1f}"
-            )
-
-    def set_goal(self, goal: str) -> None:
-        """Update the environment's active goal (used by curriculum callbacks)."""
-        self.goal = goal
-        self.reward_calculator.set_goal(goal)
-
-    def set_reward_shaping(self, shaping: Optional[Dict[str, float]]) -> None:
-        """Install additive per-signal reward shaping.
-
-        Driven by CurriculumCallback in guided mode so each curriculum
-        stage's shaping actually reaches the reward function.
-        """
-        self.reward_calculator.set_reward_shaping(shaping)
-
-    def send_text_command(self, command: str) -> bool:
-        """Send an out-of-band server command to the bot (no obs response).
-
-        Used by Mission Control's execute_command. Returns True if the
-        command was written to the socket.
-        """
-        if not self.sock:
-            return False
-        try:
-            msg = json.dumps({"action": "server_command", "command": command}) + "\n"
-            with self._send_lock:
-                self.sock.sendall(msg.encode("utf-8"))
-            return True
-        except (BrokenPipeError, ConnectionResetError, OSError) as e:
-            logger.error(f"Failed to send server command: {e}")
-            self._mark_socket_dead()
-            return False
-
-    def save_aux_state(self, prefix: str) -> None:
-        """Persist auxiliary training state (normalizer stats, RND) to disk."""
-        if self.normalizer is not None:
-            self.normalizer.save(f"{prefix}.normalizer.pkl")
-        if self.rnd_curiosity is not None:
-            self.rnd_curiosity.save(f"{prefix}.rnd.pt")
-
-    def load_aux_state(self, prefix: str) -> None:
-        """Restore auxiliary training state saved by :meth:`save_aux_state`."""
-        import os
-
-        norm_path = f"{prefix}.normalizer.pkl"
-        if self.normalizer is not None and os.path.exists(norm_path):
-            self.normalizer.load(norm_path)
-            logger.info(f"Loaded observation normalizer stats from {norm_path}")
-        rnd_path = f"{prefix}.rnd.pt"
-        if self.rnd_curiosity is not None and os.path.exists(rnd_path):
-            self.rnd_curiosity.load(rnd_path)
+        obs = self._last_raw_obs.get("obs", {}).get("self", {})
+        logger.info(
+            "Step %s | Health %.1f | Reward %.2f",
+            self.current_step,
+            obs.get("health", 0),
+            self.episode_reward,
+        )
 
     def close(self) -> None:
-        """Close environment and socket connection."""
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
+        self._mark_socket_dead()
 
-    def _dummy_observation(self) -> dict:
-        """Return a dummy observation when bot is unavailable."""
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+    def _build_info(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        obs = raw.get("obs", {})
+        self_data = obs.get("self", {})
+        return {
+            "health": self_data.get("health", 20.0),
+            "food": self_data.get("food", 20.0),
+            "position": list(self_data.get("position", [0.0, 64.0, 0.0])),
+            "held_item": self_data.get("held_item", "air"),
+            "inventory_counts": dict(self_data.get("inventory_counts", {})),
+            "overridden": raw.get("overridden", False),
+        }
+
+    def _record_chat(self, raw: Dict[str, Any]) -> None:
+        chat = raw.get("chat_event")
+        if not chat:
+            return
+        if self.trust_manager is not None:
+            response = self.trust_manager.handle_chat(chat)
+            if response and self.command_queue is not None:
+                self.command_queue.push("chat_response", response, issued_by="bot")
+        elif self.knowledge_base is not None:
+            self.knowledge_base.upsert_player(
+                uuid=chat.get("uuid", chat.get("username", "unknown")),
+                name=chat.get("username", "unknown"),
+                position=chat.get("position"),
+            )
+
+    def _poll_command(self, action: int) -> int:
+        if self.command_queue is None:
+            return action
+        cmd = self.command_queue.pop()
+        if not cmd:
+            return action
+        name = cmd.get("command", "").lower()
+        logger.info("Executing queued command: %s", name)
+        if name == "attack_nearest":
+            return ACTION_NAMES.index("skill_combat")
+        if name == "build_wall":
+            return ACTION_NAMES.index("skill_build")
+        if name in ("stop", "noop"):
+            return 0
+        return action
+
+    def _record_death(self, raw: Dict[str, Any]) -> None:
+        if self.knowledge_base is None:
+            return
+        death_context = raw.get("death_context") or {}
+        self.knowledge_base.record_death(death_context)
+
+    def _flush_episode(self) -> None:
+        if self.replay_buffer is not None and self._episode_buffer:
+            self.replay_buffer.store(
+                self._episode_buffer,
+                self.episode_reward,
+                skill_name="",
+            )
+        self._episode_buffer = []
+
+    def _dummy_observation(self) -> Dict[str, np.ndarray]:
+        space = self.observation_space
         return {
             "self_health": np.array([20.0], dtype=np.float32),
             "self_food": np.array([20.0], dtype=np.float32),
@@ -503,27 +336,29 @@ class MinecraftEnv(gym.Env):
             "self_yaw": np.array([0.0], dtype=np.float32),
             "self_pitch": np.array([0.0], dtype=np.float32),
             "self_held_item_id": np.array([0.0], dtype=np.float32),
-            "inventory": np.zeros((INVENTORY_SIZE,), dtype=np.float32),
-            "entity_type_ids": np.zeros((16,), dtype=np.float32),
-            "entity_distances": np.zeros((16, 1), dtype=np.float32),
-            "entity_healths": np.zeros((16, 1), dtype=np.float32),
-            "entity_hostiles": np.zeros((16, 1), dtype=np.float32),
-            "danger_block_types": np.zeros((8,), dtype=np.float32),
-            "danger_block_positions": np.zeros((8, 3), dtype=np.float32),
-            "danger_block_distances": np.zeros((8, 1), dtype=np.float32),
-            "poi_type_ids": np.zeros((16,), dtype=np.float32),
-            "poi_distances": np.zeros((16, 1), dtype=np.float32),
-            "poi_positions": np.zeros((16, 3), dtype=np.float32),
-            "voxel_grid": np.zeros((11, 11, 7), dtype=np.float32),
-            "voxel_hardness": np.zeros((11, 11, 7), dtype=np.float32),
-            "voxel_tool_required": np.zeros((11, 11, 7), dtype=np.float32),
-            "visited_chunks": np.zeros((64 * 3,), dtype=np.float32),
-            "event_type_ids": np.zeros((10,), dtype=np.float32),
-            "event_data": np.zeros((10,), dtype=np.float32),
+            "inventory": np.zeros(space.spaces["inventory"].shape[0], dtype=np.float32),
+            "entity_type_ids": np.zeros(MAX_ENTITIES, dtype=np.float32),
+            "entity_distances": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
+            "entity_healths": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
+            "entity_hostiles": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
+            "entity_positions": np.zeros((MAX_ENTITIES, 3), dtype=np.float32),
+            "voxel_grid": np.zeros(VOXEL_SHAPE, dtype=np.float32),
             "env_time_of_day": np.array([6000.0], dtype=np.float32),
             "env_can_see_sky": np.array([1.0], dtype=np.float32),
             "env_in_water": np.array([0.0], dtype=np.float32),
             "env_on_ground": np.array([1.0], dtype=np.float32),
             "env_danger_level": np.array([0.0], dtype=np.float32),
-            "goal_id": np.array([goal_to_id("survive_first_night")], dtype=np.float32),
         }
+
+    def _dummy_info(self) -> Dict[str, Any]:
+        return {
+            "health": 20.0,
+            "food": 20.0,
+            "position": [0.0, 64.0, 0.0],
+            "held_item": "air",
+            "inventory_counts": {},
+            "overridden": False,
+            "connection_lost": True,
+            "termination_reason": "connection_lost",
+        }
+

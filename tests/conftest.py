@@ -1,8 +1,9 @@
-"""Shared pytest fixtures and path setup."""
+"""Pytest fixtures and path setup."""
 
-import os
 import sys
+from pathlib import Path
 
-# Add the project src directory to the import path.
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(PROJECT_ROOT, "src"))
+# Add src/ to PYTHONPATH so tests can import env, agent, common.
+SRC_DIR = Path(__file__).parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
