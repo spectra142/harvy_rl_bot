@@ -8,6 +8,7 @@ Harvy is a work-in-progress Minecraft Java bot. The Python side trains a PPO pol
 - Node.js 18+
 - Minecraft Java Edition server on a private network that you own or are allowed to use
 - Git
+- MIT License: [LICENSE](LICENSE)
 
 ## Install
 
