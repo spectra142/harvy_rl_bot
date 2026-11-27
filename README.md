@@ -1,6 +1,6 @@
 # Harvy RL Bot v2
 
-Harvy is a work-in-progress Minecraft Java bot. The Python side trains a PPO policy through Gymnasium; the Node.js Mineflayer client connects to the Minecraft server. This version ships without the web control panel or dashboard.
+Harvy is a work-in-progress Minecraft Java bot. The Python side trains a PPO policy through Gymnasium; the Node.js Mineflayer client connects to the Minecraft server. This branch includes an optional local training dashboard.
 
 ## Requirements
 
@@ -40,6 +40,35 @@ python src/train.py --config configs/default.yaml --output_dir ./checkpoints
 ```
 
 To evaluate a saved model using the built-in benchmark script, run `src/eval.py` with `--model` pointing to a checkpoint. Full training automatically resumes the latest checkpoint unless `--resume none` is supplied.
+
+## Training dashboard
+
+On Arch Linux, use Python 3.10+ and Node 22+. Complete the Install section above and set the private server address, username and actual Minecraft version in `configs/default.yaml`. From the project root, start each process in a separate terminal:
+
+```bash
+# 1. Training bridge (uses your configured private Minecraft server)
+TCP_PORT=9876 node bot/index.js
+```
+
+```bash
+# 2. Evaluation bridge (example: a second, resettable private world on this machine)
+MC_HOST=127.0.0.1 MC_PORT=25566 MC_USERNAME=HarvyEval TCP_PORT=9877 node bot/index.js
+```
+
+```bash
+# 3. Local dashboard and trainer supervisor
+.venv/bin/python dashboard/server.py
+```
+
+Open **http://127.0.0.1:8765** and click **Start training** once the training bot has spawned. The dashboard owns its trainer. The separate evaluation bridge is needed only for benchmarks. To start a new dashboard run with an existing trusted Harvy model, add `--resume-from /path/to/final_model.zip` on the first launch. Both bridge clients should use compatible Minecraft versions and distinct usernames.
+
+- **Training** shows the latest step, the mean reward and median elapsed survival across the last 20 completed episodes, and the return curve. Squares identify saved checkpoints. The first-person terrain preview reconstructs a 33 × 33 × 21 volume from loaded blocks around the bot about once per second. Colors approximate block materials. Health, food and held item come from the bot.
+- **Pause training** stops after a bridge step and saves the policy. Wait for **Paused** before shutting down the bridge. **Resume training** loads the saved parameters, optimizer and step counter. PPO starts a fresh rollout after a restart. Closing the browser tab leaves training running.
+- **Benchmarks** compares the starting policy and a snapshot of the selected checkpoint on the evaluation bridge. Each row shows successful episodes / attempts. Reset your evaluation world as needed for comparable starting conditions. The comparison identifies the checkpoint and evaluation world it measured.
+- **Checkpoints** lists saved policies, sizes and save times. Download a ZIP or evaluate that specific save. Results and checkpoint downloads remain available after restarting the dashboard.
+- **Settings** saves local bridge ports, display names and evaluation episode counts. It applies while jobs are idle. Minecraft server addresses still belong to the bridge configuration.
+
+The dashboard listens only on loopback. Its default data directory is `~/.local/share/harvy/dashboard`; use `--data /path/to/run` to keep another experiment separate. Use the training or evaluation log link to diagnose a stopped job.
 
 ## Reproducible baseline
 

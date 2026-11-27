@@ -1,9 +1,22 @@
 """Periodic and final PPO checkpoint persistence."""
 
+import os
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Optional
 
 from stable_baselines3.common.callbacks import BaseCallback
+
+
+def save_checkpoint(model, path):
+    """Publish completed archives atomically so readers can snapshot a running job."""
+    with NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as file:
+        temp = Path(file.name)
+    try:
+        model.save(str(temp))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class HarvyTrainingCallback(BaseCallback):
@@ -27,7 +40,7 @@ class HarvyTrainingCallback(BaseCallback):
     def _on_step(self) -> bool:
         if self.num_timesteps % self.checkpoint_freq < self.training_env.num_envs:
             path = self.checkpoint_dir / f"harvy_{self.num_timesteps}_steps.zip"
-            self.model.save(str(path))
+            save_checkpoint(self.model, path)
             if self.verbose:
                 print(f"[callback] saved checkpoint {path}")
 
@@ -35,7 +48,7 @@ class HarvyTrainingCallback(BaseCallback):
 
     def _on_training_end(self) -> None:
         final_path = self.checkpoint_dir / "final_model.zip"
-        self.model.save(str(final_path))
+        save_checkpoint(self.model, final_path)
 
 
 def find_latest_checkpoint(checkpoint_dir: str) -> Optional[str]:

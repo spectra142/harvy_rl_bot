@@ -8,6 +8,7 @@
  * JS -> Python: { seq: int, obs: {...}, reward_signal: {...}, terminated: bool, overridden: bool }
  */
 
+const { cameraTerrain } = require("./camera");
 const net = require("net");
 const { applyAction, releaseAllControls } = require("./actions");
 const { checkSurvival } = require("./survival");
@@ -122,14 +123,15 @@ class BotConnection {
     if (msg.chat && !/^[\s/]/.test(msg.chat)) bot.chat(msg.chat);
     await bot.waitForTicks(1);
     if (this.socket === socket && !socket.destroyed && this.getBot() === bot) {
-      this.sendObservation(seq, survival.active);
+      this.sendObservation(seq, survival.active, msg.view === true);
     } else {
       socket.destroy();
     }
   }
 
-  sendObservation(seq, overridden) {
+  sendObservation(seq, overridden, view = false) {
     const payload = this.getObservation(overridden);
+    if (view) payload.terrain = cameraTerrain(this.getBot());
     payload.seq = seq;
     this.send(payload);
   }

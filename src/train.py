@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from common.config import load_config
 from env.minecraft_env import MinecraftEnv
 from agent.ppo_agent import create_ppo_agent, make_vec_env, load_agent
-from agent.callbacks import HarvyTrainingCallback, find_latest_checkpoint
+from agent.callbacks import HarvyTrainingCallback, find_latest_checkpoint, save_checkpoint
 from memory.knowledge_base import KnowledgeBase
 from memory.experience_replay import ExperienceReplay
 from memory.trust_manager import TrustManager
@@ -72,6 +72,7 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Number of parallel environments",
     )
+    parser.add_argument("--dashboard-dir", type=Path, help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -188,18 +189,41 @@ def main():
         verbose=1,
     )
 
+    feed = None
+    if args.dashboard_dir:
+        from common.dashboard_state import TrainingFeed
+        from stable_baselines3.common.callbacks import BaseCallback
+
+        env.dashboard_view = True
+        feed = TrainingFeed(args.dashboard_dir)
+        initial = args.dashboard_dir / "initial_policy.zip"
+        if not initial.exists():
+            save_checkpoint(model, initial)
+
+        class DashboardCallback(BaseCallback):
+            def _on_step(self):
+                info = self.locals["infos"][0]
+                raw = info["dashboard_observation"]
+                if raw:
+                    feed.update(self.num_timesteps, info, raw, self.model.device)
+                return not (args.dashboard_dir / "pause").exists()
+
+        callback = [callback, DashboardCallback()]
+
     try:
         model.learn(
             total_timesteps=total_timesteps,
             callback=callback,
-            progress_bar=True,
+            progress_bar=not args.dashboard_dir,
             reset_num_timesteps=False if resume_path else True,
         )
     except KeyboardInterrupt:
         logger.info("Training interrupted by user")
     finally:
         final_path = ckpt_dir / "final_model.zip"
-        model.save(str(final_path))
+        save_checkpoint(model, final_path)
+        if feed:
+            feed.db.close()
         logger.info("Saved final model to %s", final_path)
         env.close()
         kb.close()

@@ -1,6 +1,7 @@
 """Gymnasium environment bridging Python RL to the Mineflayer bot."""
 
 import gymnasium as gym
+import time
 import socket
 import json
 import logging
@@ -55,6 +56,8 @@ class MinecraftEnv(gym.Env):
         self.reward_calculator = RewardCalculator(**reward_config)
 
         self.sock: Optional[socket.socket] = None
+        self.dashboard_view = False
+        self._next_frame = 0.0
         self.current_step = 0
         self.episode_reward = 0.0
         self._last_obs: Optional[Dict[str, np.ndarray]] = None
@@ -195,7 +198,12 @@ class MinecraftEnv(gym.Env):
                 )
 
         if self.sock:
-            self._send({"action": {**action_index_to_command(low_action), **skill_info.get("command", {})}, "chat": self._reply, "seq": self.current_step})
+            message = {"action": {**action_index_to_command(low_action), **skill_info.get("command", {})},
+                       "chat": self._reply, "seq": self.current_step}
+            if self.dashboard_view and time.monotonic() >= self._next_frame:
+                message["view"] = True
+                self._next_frame = time.monotonic() + 1
+            self._send(message)
             raw = self._recv()
         else:
             raw = None
@@ -218,6 +226,8 @@ class MinecraftEnv(gym.Env):
 
         info = self._build_info(raw)
         info["step"] = self.current_step
+        if self.dashboard_view:
+            info["dashboard_observation"] = raw
         info["episode_reward"] = self.episode_reward
         info["reward_signal"] = reward_signal
         info["termination_reason"] = (
