@@ -19,7 +19,7 @@ from agent.callbacks import HarvyTrainingCallback, find_latest_checkpoint
 from memory.knowledge_base import KnowledgeBase
 from memory.experience_replay import ExperienceReplay
 from memory.trust_manager import TrustManager
-from web.command_queue import CommandQueue
+from common.command_queue import CommandQueue
 
 logging.basicConfig(
     level=logging.INFO,

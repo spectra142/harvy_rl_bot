@@ -37,7 +37,7 @@ class CommandQueue:
         )
         self._conn.commit()
 
-    def push(self, command: str, args: str = "", issued_by: str = "web") -> None:
+    def push(self, command: str, args: str = "", issued_by: str = "local") -> None:
         self._conn.execute(
             "INSERT INTO pending_commands (time, command, args, issued_by) VALUES (?, ?, ?, ?)",
             (time.time(), command, args, issued_by),

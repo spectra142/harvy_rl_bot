@@ -1,15 +1,15 @@
-"""Tests for web command queue."""
+"""Tests for the shared command queue."""
 
 import tempfile
 from pathlib import Path
 
-from web.command_queue import CommandQueue
+from common.command_queue import CommandQueue
 
 
 def test_push_and_pop():
     with tempfile.TemporaryDirectory() as tmp:
         cq = CommandQueue(Path(tmp) / "test.db")
-        cq.push("attack_nearest", "", "web")
+        cq.push("attack_nearest", "", "local")
         cmd = cq.pop()
         assert cmd["command"] == "attack_nearest"
         assert cq.pop() is None

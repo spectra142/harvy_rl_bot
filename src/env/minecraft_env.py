@@ -71,20 +71,30 @@ class MinecraftEnv(gym.Env):
     # Connection helpers
     # ------------------------------------------------------------------
     def _connect(self) -> None:
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+        if self.sock is not None:
+            return
 
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(self.tcp_timeout)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(self.tcp_timeout)
         try:
-            self.sock.connect((self.host, self.port))
+            sock.connect((self.host, self.port))
             logger.info("Connected to bot at %s:%s", self.host, self.port)
-        except (ConnectionRefusedError, socket.timeout) as e:
+            self.sock = sock
+        except OSError as e:
+            sock.close()
+            self.sock = None
             logger.error("Failed to connect to bot: %s", e)
             raise
+
+    def _mark_socket_dead(self) -> None:
+        sock, self.sock = self.sock, None
+        self._recv_buffer = ""
+        self._recv_queue.clear()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _send(self, payload: Dict[str, Any]) -> None:
         if not self.sock:
@@ -94,6 +104,7 @@ class MinecraftEnv(gym.Env):
             self.sock.sendall(msg.encode("utf-8"))
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
             logger.error("Failed to send: %s", e)
+            self._mark_socket_dead()
 
     def _recv(self) -> Optional[Dict[str, Any]]:
         if not self.sock:
@@ -109,6 +120,7 @@ class MinecraftEnv(gym.Env):
             while True:
                 data = self.sock.recv(8192)
                 if not data:
+                    self._mark_socket_dead()
                     return None
                 self._recv_buffer += data
                 while b"\n" in self._recv_buffer:
@@ -122,6 +134,7 @@ class MinecraftEnv(gym.Env):
                     return self._recv_queue.pop(0)
         except (socket.timeout, ConnectionResetError, OSError) as e:
             logger.error("Failed to receive: %s", e)
+            self._mark_socket_dead()
             return None
 
     # ------------------------------------------------------------------
@@ -140,7 +153,8 @@ class MinecraftEnv(gym.Env):
         self._episode_buffer = []
         self.skill_executor.reset()
 
-        self._connect()
+        if self.sock is None:
+            self._connect()
 
         # Tell the bot to reset control state.
         self._send({"reset": True, "seq": 0})
@@ -163,7 +177,7 @@ class MinecraftEnv(gym.Env):
         self.current_step += 1
         action = int(np.clip(action, 0, self.action_space.n - 1))
 
-        # Allow web/owner commands to override the RL action for one step.
+        # Allow trusted queued commands to override the RL action for one step.
         action = self._poll_command(action)
 
         # Resolve high-level skill actions to low-level commands.
@@ -249,12 +263,7 @@ class MinecraftEnv(gym.Env):
         )
 
     def close(self) -> None:
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
+        self._mark_socket_dead()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -352,3 +361,4 @@ class MinecraftEnv(gym.Env):
             "connection_lost": True,
             "termination_reason": "connection_lost",
         }
+
