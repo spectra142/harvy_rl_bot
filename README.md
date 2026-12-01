@@ -77,9 +77,39 @@ Use `--episodes 1 --seeds 17` for a shorter run. `--tasks` accepts any comma-sep
 
 ## Verify
 
+### Release checks
+
+From the repository root, after installing the Python dependencies:
+
 ```bash
-source .venv/bin/activate
-python -m pytest tests/ -q
+bash test.sh
+.venv/bin/python scripts/train_smoke_test.py
 ```
+
+The smoke test uses a **simulated loopback bridge**, not Minecraft. It runs a
+64-step CPU PPO rollout, reloads the checkpoint, and checks that another
+64 steps update the policy and preserve optimizer state. The test suite also
+checks that corrupt checkpoint archives fall back to eligible intact backups
+and that a failed training run leaves the existing final checkpoint untouched.
+This does not test world state, game mechanics, or live learning transfer.
+
+For a live collection probe, start a separate Mineflayer bridge on your own
+private evaluation world (for example on port 9877). Supply a checkpoint you
+created or trust. Run this from the repository root, replacing the model path
+if your output directory is different:
+
+```bash
+.venv/bin/python scripts/skill_live_test.py \
+  --model checkpoints/checkpoints/final_model.zip --eval-port 9877 \
+  --max-steps 128 --output ./collection-probe.json
+```
+
+Use a new report path each run. The probe records the policy action, inventory,
+reward signals and bridge overrides at each step. It is a diagnostic, not
+training, and finding fewer than eight net new logs is a reported result, not
+a command failure. For paired transfer tests, restore the Minecraft world and
+the bot player's state server-side before every trial. A Python seed resets
+neither. Test the old checkpoint against the untrained one on the same
+held-out world *before* any training there.
 
 This is experimental software. Use it only on private servers where you have permission to run bots.

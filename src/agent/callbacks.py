@@ -1,9 +1,24 @@
 """Periodic and final PPO checkpoint persistence."""
 
+import logging
+import os
+from tempfile import NamedTemporaryFile
+import zipfile
 from pathlib import Path
 from typing import Optional
 
 from stable_baselines3.common.callbacks import BaseCallback
+
+
+def save_checkpoint(model, path):
+    """Publish completed archives atomically."""
+    with NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as file:
+        temp = Path(file.name)
+    try:
+        model.save(str(temp))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class HarvyTrainingCallback(BaseCallback):
@@ -27,26 +42,37 @@ class HarvyTrainingCallback(BaseCallback):
     def _on_step(self) -> bool:
         if self.num_timesteps % self.checkpoint_freq < self.training_env.num_envs:
             path = self.checkpoint_dir / f"harvy_{self.num_timesteps}_steps.zip"
-            self.model.save(str(path))
+            save_checkpoint(self.model, path)
             if self.verbose:
                 print(f"[callback] saved checkpoint {path}")
 
         return True
 
-    def _on_training_end(self) -> None:
-        final_path = self.checkpoint_dir / "final_model.zip"
-        self.model.save(str(final_path))
-
 
 def find_latest_checkpoint(checkpoint_dir: str) -> Optional[str]:
-    """Return path to the most recent checkpoint by step count."""
+    """Choose the newest intact checkpoint; never silently discard a failed run."""
     cp_dir = Path(checkpoint_dir)
-    if not cp_dir.exists():
-        return None
-    numbered = [(int(p.stem.split("_")[1]), p) for p in cp_dir.glob("harvy_*_steps.zip")
-                if p.stem.split("_")[1].isdigit()]
-    latest = max(numbered)[1] if numbered else None
+    numbered = sorted(
+        (p for p in cp_dir.glob("harvy_*_steps.zip")
+         if p.name.removeprefix("harvy_").removesuffix("_steps.zip").isdecimal()),
+        key=lambda p: int(p.name.removeprefix("harvy_").removesuffix("_steps.zip")),
+        reverse=True,
+    )
     final = cp_dir / "final_model.zip"
-    if final.exists() and (latest is None or final.stat().st_mtime_ns >= latest.stat().st_mtime_ns):
-        return str(final)
-    return str(latest) if latest else None
+    candidates = list(numbered)
+    if final.is_file():
+        latest = numbered[0] if numbered else None
+        position = 0 if latest is None or final.stat().st_mtime_ns >= latest.stat().st_mtime_ns else 1
+        candidates.insert(position, final)
+
+    for candidate in candidates:
+        try:
+            with zipfile.ZipFile(candidate) as archive:
+                if {"data", "policy.pth"}.issubset(archive.namelist()) and archive.testzip() is None:
+                    return str(candidate)
+        except (OSError, zipfile.BadZipFile, RuntimeError):
+            pass
+        logging.getLogger(__name__).warning("Skipping invalid checkpoint archive %s", candidate)
+    if candidates:
+        raise ValueError(f"No intact checkpoint in {cp_dir}; specify a valid --resume path or use --resume none intentionally")
+    return None

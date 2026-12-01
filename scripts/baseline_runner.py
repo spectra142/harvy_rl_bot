@@ -221,7 +221,8 @@ def verify_checkpoint(path: Path, live_model: PPO | None, device: str) -> tuple[
 
 def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
              seed: int, episodes: int, task_names: list[str], device: str,
-             live_model: PPO | None) -> tuple[dict[str, Any], dict[str, Any]]:
+             live_model: PPO | None, *, max_steps: int | None = None,
+             capture_steps: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     sys.path.insert(0, str(repo / "src"))
     model, integrity = verify_checkpoint(checkpoint, live_model, device)
     source_model = integrity.pop("_live_model")
@@ -267,7 +268,9 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                 signal_totals: dict[str, float] = {}
                 steps = 0
                 terminated = truncated = False
-                while not (terminated or truncated) and steps < task["max_steps"]:
+                cap = task["max_steps"] if max_steps is None else min(max_steps, task["max_steps"])
+                evidence = []
+                while not (terminated or truncated) and steps < cap:
                     action, _ = model.predict(obs, deterministic=True)
                     obs, reward, terminated, truncated, info = wrapped_env.step(action)
                     if info.get("connection_lost"):
@@ -275,6 +278,8 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                             f"Evaluation bridge connection lost during {name} at step {steps + 1}"
                         )
                     steps += 1
+                    if not math.isfinite(float(reward)):
+                        raise BaselineError(f"Non-finite evaluation reward at step {steps}")
                     total_reward += float(reward)
                     min_health = min(min_health, float(info.get("health", 20.0)))
                     progress.update(obs, info, terminated)
@@ -283,6 +288,14 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                         parsed = number(value)
                         if parsed is not None:
                             signal_totals[key] = signal_totals.get(key, 0.0) + parsed
+                    if capture_steps:
+                        evidence.append({
+                            "step": steps, "policy_action": int(np.asarray(action).item()),
+                            "reward": float(reward), "inventory_counts": info["inventory_counts"],
+                            "reward_signal": info["reward_signal"],
+                            "bridge_overridden": bool(info["overridden"]),
+                            "skill_active": bool(info.get("skill_info")),
+                        })
                     if progress.value >= task["target"]:
                         break
                 success = progress.finish()
@@ -304,6 +317,7 @@ def evaluate(repo: Path, config: dict, checkpoint: Path, endpoint: dict,
                     "action_overrides": overrides,
                     "termination_reason": info.get("termination_reason"),
                     "elapsed_seconds": time.monotonic() - start,
+                    **({"step_evidence": evidence} if capture_steps else {}),
                 })
     finally:
         if wrapped_env is not None:

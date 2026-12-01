@@ -34,3 +34,15 @@ def test_combat_clock_resets_when_danger_passes(monkeypatch):
     assert not progress.finish()
     progress.update(danger, {}, False)
     assert progress.finish()
+
+
+def test_log_pickup_does_not_count_dropped_logs_twice():
+    info = {"inventory_counts": {"oak_log": 20}}
+    obs = {"env_danger_level": [0]}
+    progress = Progress("gather_8_logs", None, info, obs)
+    for count in (24, 20, 24, 20, 24):
+        progress.update(obs, {"inventory_counts": {"oak_log": count}}, False)
+    assert progress.value == 4
+    assert not progress.finish()
+    progress.update(obs, {"inventory_counts": {"oak_log": 28}}, False)
+    assert progress.finish()

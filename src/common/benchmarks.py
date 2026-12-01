@@ -15,7 +15,7 @@ class Progress:
         self.task = TASKS[name]
         self.env = env
         self.kind = self.task["kind"]
-        self.previous = self.count(info) if self.kind == "logs" else 0
+        self.initial_logs = self.count(info) if self.kind == "logs" else 0
         self.started = time.monotonic()
         self.danger_since = self.started if obs["env_danger_level"][0] >= .5 else None
         self.initial_kills = env.hostile_kill_count() if self.kind == "hostile" else 0
@@ -30,9 +30,7 @@ class Progress:
         if self.kind == "stone":
             self.value += info["reward_signal"]["stone_mined"]
         elif self.kind == "logs":
-            current = self.count(info)
-            self.value += max(0, current - self.previous)
-            self.previous = current
+            self.value = max(self.value, self.count(info) - self.initial_logs)
         elif self.kind == "survival":
             self.value = 0 if died else now - self.started
         elif self.kind == "combat":
