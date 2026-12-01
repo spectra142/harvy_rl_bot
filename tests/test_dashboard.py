@@ -43,3 +43,20 @@ def test_chart_uses_completed_episodes_and_world_frame(tmp_path, monkeypatch):
     finally:
         feed.db.close()
         app.lockfile.close()
+
+
+def test_corrupt_final_checkpoint_does_not_break_dashboard(tmp_path):
+    import zipfile
+
+    app = Console(tmp_path, ROOT / "configs/default.yaml")
+    try:
+        retained = app.ckpts / "harvy_64_steps.zip"
+        with zipfile.ZipFile(retained, "w") as archive:
+            archive.writestr("data", '{"num_timesteps": 64}')
+            archive.writestr("policy.pth", "fixture")
+        (app.ckpts / "final_model.zip").write_bytes(b"incomplete")
+        (app.ckpts / "harvy_invalid_steps.zip").write_bytes(b"bad name")
+        assert app.checkpoints() == [retained]
+        assert [item["step"] for item in app.state()["checkpoints"]] == [64]
+    finally:
+        app.lockfile.close()

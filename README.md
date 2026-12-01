@@ -204,3 +204,38 @@ Choose a **new output directory outside the checkout** for each run. Open `basel
 [Bridge](bot/) · [Trainer and evaluator](src/) · [Policy network](src/agent/) · [Skills](src/skills/) · [Persistent memory](src/memory/) · [Dashboard](dashboard/) · [Baseline runner](scripts/baseline_runner.py) · [Tests](tests/) · [MIT license](LICENSE)
 
 The dashboard release passed 46 repository tests. Its Linux browser integration exercised training, pause/resume, checkpoint download and all five benchmarks against simulated private bridges. Terrain capture was checked against a local Prismarine world. Live-server behavior and platform-specific installation paths still need independent verification.
+
+### Release checks
+
+From the repository root, after installing the Python dependencies:
+
+```bash
+bash test.sh
+.venv/bin/python scripts/train_smoke_test.py
+```
+
+The smoke test uses a **simulated loopback bridge**, not Minecraft. It runs a
+64-step CPU PPO rollout, reloads the checkpoint, and checks that another
+64 steps update the policy and preserve optimizer state. The test suite also
+checks that corrupt checkpoint archives fall back to eligible intact backups
+and that a failed training run leaves the existing final checkpoint untouched.
+This does not test world state, game mechanics, or live learning transfer.
+
+For a live collection probe, start a separate Mineflayer bridge on your own
+private evaluation world (for example on port 9877). Supply a checkpoint you
+created or trust. Run this from the repository root, replacing the model path
+if your output directory is different:
+
+```bash
+.venv/bin/python scripts/skill_live_test.py \
+  --model /path/to/your/final_model.zip --eval-port 9877 \
+  --max-steps 128 --output ./collection-probe.json
+```
+
+Use a new report path each run. The probe records the policy action, inventory,
+reward signals and bridge overrides at each step. It is a diagnostic, not
+training, and finding fewer than eight net new logs is a reported result, not
+a command failure. For paired transfer tests, restore the Minecraft world and
+the bot player's state server-side before every trial. A Python seed resets
+neither. Test the old checkpoint against the untrained one on the same
+held-out world *before* any training there.

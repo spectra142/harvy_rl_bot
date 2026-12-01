@@ -68,11 +68,16 @@ class Console:
         write_json(self.data / "settings.json", self.settings)
 
     def checkpoints(self):
-        files = list(self.ckpts.glob("harvy_*_steps.zip"))
-        final = self.ckpts / "final_model.zip"
-        if final.is_file():
-            files.append(final)
-        return sorted(files, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        numbered = [p for p in self.ckpts.glob("harvy_*_steps.zip")
+                    if p.name.removeprefix("harvy_").removesuffix("_steps.zip").isdecimal()]
+        saved = []
+        for path in [*numbered, self.ckpts / "final_model.zip"]:
+            try:
+                if zipfile.is_zipfile(path):
+                    saved.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        return [path for _, path in sorted(saved, reverse=True)]
 
     def launch(self, script, args, logfile):
         cfg = dict(self.config)
@@ -159,11 +164,15 @@ class Console:
         trend = [[r[0], round(statistics.mean(x[1] for x in rows[max(0,i-19):i+1]), 3)] for i,r in enumerate(rows)]
         files = []
         for p in self.checkpoints():
-            stat = p.stat()
-            step = int(p.name.split("_")[1]) if p.name.startswith("harvy_") else None
-            if step is None:
-                with zipfile.ZipFile(p) as archive:
-                    step = json.loads(archive.read("data"))["num_timesteps"]
+            try:
+                stat = p.stat()
+                if p.name.startswith("harvy_"):
+                    step = int(p.name.removeprefix("harvy_").removesuffix("_steps.zip"))
+                else:
+                    with zipfile.ZipFile(p) as archive:
+                        step = int(json.loads(archive.read("data"))["num_timesteps"])
+            except (OSError, zipfile.BadZipFile, ValueError, KeyError, TypeError):
+                continue
             files.append(dict(name=p.name, step=step, size=stat.st_size, saved=stat.st_mtime))
         return dict(run=self.run_id, phase=self.phase, training=bool(self.trainer), evaluating=bool(self.evaluator),
             evaluation=self.evaluation, settings=self.settings, results=self.results, checkpoints=files,
