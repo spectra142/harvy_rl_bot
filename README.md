@@ -1,45 +1,126 @@
 # Harvy RL Bot v2
 
-Harvy is a work-in-progress Minecraft Java bot. The Python side trains a PPO policy through Gymnasium; the Node.js Mineflayer client connects to the Minecraft server and serves a local dashboard where you can take the controls and teach Harvy by example.
+Harvy is a Minecraft Java bot that plays survival on its own. Its first goal is the whole game: start with nothing, beat the Ender Dragon and bring home the dragon egg. You can watch, take the controls, give it chat commands, or train its AI.
 
-## Requirements
+## What Harvy can do
 
-- Python 3.10+
-- Node.js 22+
-- Minecraft Java Edition server on a private network that you own or are allowed to use
-- Git
-- MIT License: [LICENSE](LICENSE)
+- **Play on its own.** It works through the dragon run step by step: wood and stone tools, food, a bed, iron gear, diamonds, then obsidian and a lit Nether portal. Later phases are listed in [The dragon run](#the-dragon-run).
+- **Get anything you ask for.** `harvy get iron_pickaxe` works out the whole recipe tree, then gathers, mines, smelts and crafts it.
+- **Stay alive.** It eats, fights or runs from mobs, avoids lava, sleeps at night and goes home.
+- **Remember.** It remembers where it saw ores, trees, chests and beds, plus its home and how far the run got. Each server world has its own memory, so a new server starts a new run.
+- **Let you drive.** A web dashboard shows a live 3D view, health, inventory and an activity feed. Press a key to take over.
+- **Learn.** An optional Python trainer (PPO) learns which skill to use when, from its own play and from your driving. An optional AI coach (Ollama, with Claude as a backup) helps when it gets stuck.
 
-## Install
+## How it works
+
+```
+Minecraft server  <──>  bot/ (Node.js, Mineflayer)  <──TCP 9876──>  src/ (Python, optional)
+                         missions, autoplay, reflexes,              PPO trainer, AI coach
+                         memory, dashboard :8080
+```
+
+- **`bot/` is Harvy's body and brain for playing.** It joins the server as a player through [Mineflayer](https://github.com/PrismarineJS/mineflayer), finds paths, mines, crafts and fights, and runs the dragon run when idle. This is all you need for Harvy to play.
+- **`src/` is the learning side.** `src/train.py` connects to the bot over TCP, picks skills with a PPO policy and learns from the rewards. You only need it to train Harvy or to use the AI coach.
+- **`memory/`** holds what Harvy learned about each world (see [The dragon run](#the-dragon-run)). It is never committed.
+
+## Setup
+
+You need:
+
+- **A Minecraft Java server you own or may use, on your PC or LAN.** Harvy joins without a Mojang account, so set `online-mode=false` in the server's `server.properties`. Only do this on a private server. The default version is 1.21.1; others work if you set `mc_version`. Running your own 1.21 server needs Java 21.
+- **Node.js 22 or newer** and **Git**.
+- **Python 3.10 or newer**, only for training and the AI coach. PyTorch is a large download, about 1 to 3 GB.
+
+### Windows
+
+In PowerShell:
+
+```powershell
+winget install OpenJS.NodeJS.LTS
+winget install Git.Git
+winget install Python.Python.3.12
+# Close and reopen PowerShell so the new commands are found.
+git clone https://github.com/spectra142/harvy_rl_bot.git
+cd harvy_rl_bot
+npm ci --prefix bot
+
+# Optional, for training and the coach:
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+If `Activate.ps1` is blocked, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+
+### macOS
+
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install node git python
+git clone https://github.com/spectra142/harvy_rl_bot.git
+cd harvy_rl_bot
+npm ci --prefix bot
+
+# Optional, for training and the coach:
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### Linux
+
+Install Git and Python with your package manager, for example `sudo apt install git python3 python3-venv` (Debian, Ubuntu) or `sudo pacman -S git python nodejs npm` (Arch). The Node.js in Debian and Ubuntu is often older than 22, so there get it from <https://nodejs.org> or with [nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`). Then:
 
 ```bash
 git clone https://github.com/spectra142/harvy_rl_bot.git
 cd harvy_rl_bot
-python -m venv .venv
+npm ci --prefix bot
+
+# Optional, for training and the coach:
+python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-npm ci --prefix bot
 ```
 
-Edit `configs/default.yaml`. Set `environment.mc_host`, `mc_port`, `mc_username`, and `mc_version`, and set `owner.name`. Keep the Minecraft server and bot on your private server or LAN.
+### Configure
+
+Edit `configs/default.yaml`, or set the same values as environment variables when you start the bot:
+
+| Setting | Variable | Default | What it is |
+|---|---|---|---|
+| `environment.mc_host` | `MC_HOST` | `localhost` | server address |
+| `environment.mc_port` | `MC_PORT` | `25565` | server port |
+| `environment.mc_username` | `MC_USERNAME` | `harvy` | Harvy's player name, at most 16 letters, digits or `_` |
+| `environment.mc_version` | `MC_VERSION` | `1.21.1` | must match the server |
+| `owner.name` | `HARVY_OWNER` | none | your Minecraft name; only you can give chat commands |
+
+Values still set to `YOUR_..._HERE` count as not set, so the defaults apply. Keep the server, the bot and the dashboard on your own PC or LAN.
 
 ## Run Harvy
 
-Start the Mineflayer bridge:
+Start the bot. Harvy joins the server and starts playing:
 
 ```bash
+# macOS / Linux
 cd bot
-MC_HOST=127.0.0.1 MC_PORT=25565 MC_USERNAME=HarvyBot TCP_PORT=9876 node index.js
+MC_HOST=127.0.0.1 MC_PORT=25565 HARVY_OWNER=YourName node index.js
 ```
 
-In a second terminal, from the repository root:
+```powershell
+# Windows PowerShell
+cd bot
+$env:MC_HOST="127.0.0.1"; $env:MC_PORT="25565"; $env:HARVY_OWNER="YourName"
+node index.js
+```
+
+Open the dashboard at <http://127.0.0.1:8080>. In Minecraft chat, type `harvy help` for the commands. Press Ctrl+C to stop: Harvy saves his memory first. `HARVY_AUTOPLAY=0` keeps him idle until you give him something to do.
+
+To train Harvy's AI as well, start the trainer in a second terminal from the repository root, with the virtual environment active (`source .venv/bin/activate`, or `.venv\Scripts\Activate.ps1` on Windows):
 
 ```bash
-source .venv/bin/activate
 python src/train.py --config configs/default.yaml --output_dir ./checkpoints
 ```
-
-Open the dashboard at <http://127.0.0.1:8080> once both are running.
 
 ## Dashboard: take over and teach
 
@@ -219,6 +300,8 @@ From the repository root, after installing the Python dependencies:
 bash test.sh
 .venv/bin/python scripts/train_smoke_test.py
 ```
+
+On Windows, run `bash test.sh` from Git Bash, or run the parts directly: `node --test bot/test/` and `python -m pytest tests -q`.
 
 The smoke test uses a **simulated loopback bridge**, not Minecraft. It runs a
 64-step CPU PPO rollout, reloads the checkpoint, and checks that another
