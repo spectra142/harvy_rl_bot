@@ -1,7 +1,6 @@
 """PPO agent setup for Harvy v2."""
 
 import os
-from copy import deepcopy
 from typing import Optional
 
 import gymnasium as gym
@@ -88,15 +87,11 @@ def load_agent(path: str, env: gym.Env, device: str = "auto") -> Optional[PPO]:
         return None
     try:
         return PPO.load(path, env=env, device=device)
-    except ValueError as exc:
-        if "Observation spaces do not match" not in str(exc):
+    except (ValueError, RuntimeError) as exc:
+        # Spaces checks raise ValueError; an older network shape fails in load_state_dict.
+        if "do not match" not in str(exc) and "size mismatch" not in str(exc):
             raise
-        # Only migrate the exact bounds used by the older Harvy encoder.
-        legacy = deepcopy(env.observation_space)
-        for key, high in (("voxel_grid", 255), ("entity_healths", 100)):
-            space = legacy[key]
-            legacy.spaces[key] = gym.spaces.Box(0, high, space.shape, dtype=space.dtype)
-        if PPO.load(path, device=device).observation_space != legacy:
-            raise
-    return PPO.load(path, env=env, device=device,
-                    custom_objects={"observation_space": env.observation_space})
+        raise SystemExit(
+            f"{path} was trained by an older Harvy (its skills or how it sees the world changed). "
+            "Start a new run with --resume none or a new --output_dir."
+        ) from exc

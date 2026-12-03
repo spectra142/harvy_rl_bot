@@ -20,6 +20,9 @@ for f in bot/src/*.js; do
     node --check "$f"
 done
 
+echo "==> JavaScript tests"
+node --test bot/test/
+
 echo "==> Python tests"
 "$PYTHON" -m pytest tests/ -q
 

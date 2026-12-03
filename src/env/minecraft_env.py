@@ -4,19 +4,29 @@ import gymnasium as gym
 import socket
 import json
 import logging
+import time
 import numpy as np
 from typing import Optional, Tuple, Dict, Any
 
-from .observation import build_observation, get_observation_space, MAX_ENTITIES, VOXEL_SHAPE
-from .action_space import action_index_to_command, get_action_space, is_skill_action, LOW_LEVEL_ACTION_COUNT, ACTION_NAMES
+from .observation import build_observation, get_observation_space
+from .action_space import action_index_to_command, get_action_space, human_action, ACTION_NAMES
 from .rewards import RewardCalculator
 from skills.skill_executor import SkillExecutor
 from skills.combat_skill import CombatSkill
 from skills.build_skill import BuildSkill
 from skills.gather_skill import GatherSkill
 from skills.flee_skill import FleeSkill
+from skills.craft_skill import CraftSkill
+from skills.eat_skill import EatSkill
+from skills.explore_skill import ExploreSkill
+from skills.shelter_skill import ShelterSkill
+from skills.mission_skills import HuntSkill, MineIronSkill, FarmSkill, SleepSkill, MineDiamondsSkill, FishSkill
 
 logger = logging.getLogger(__name__)
+
+# How long to wait for the Mineflayer bot to come back (respawn, kick, reconnect)
+# before giving up on a step.
+BOT_READY_WAIT_S = 60.0
 
 
 class MinecraftEnv(gym.Env):
@@ -32,10 +42,7 @@ class MinecraftEnv(gym.Env):
         tcp_timeout: float = 30.0,
         reward_config: Optional[Dict[str, Any]] = None,
         render_mode: Optional[str] = None,
-        knowledge_base: Any = None,
-        replay_buffer: Any = None,
-        trust_manager: Any = None,
-        command_queue: Any = None,
+        coach: Any = None,
     ):
         super().__init__()
         self.host = host
@@ -43,10 +50,6 @@ class MinecraftEnv(gym.Env):
         self.max_episode_steps = max_episode_steps
         self.tcp_timeout = tcp_timeout
         self.render_mode = render_mode
-        self.knowledge_base = knowledge_base
-        self.replay_buffer = replay_buffer
-        self.trust_manager = trust_manager
-        self.command_queue = command_queue
 
         self.action_space = get_action_space()
         self.observation_space = get_observation_space()
@@ -62,10 +65,20 @@ class MinecraftEnv(gym.Env):
         self._last_info: Optional[Dict[str, Any]] = None
         self._recv_buffer = b""
         self._recv_queue: list = []
-        self._episode_buffer: list = []
+        # Human demonstrations from the dashboard, handed to the training
+        # callback through the next step's info["demonstrations"].
+        self._demos: list = []
+        self.demo_count = 0
+        self.learning_stats: Optional[Dict[str, Any]] = None
+        self.coach = coach
+        self._coach_note: Optional[str] = None
 
         # Skill framework.
-        self.skill_executor = SkillExecutor([CombatSkill(), BuildSkill(), GatherSkill(), FleeSkill()])
+        self.skill_executor = SkillExecutor([
+            CombatSkill(), BuildSkill(), GatherSkill(), FleeSkill(),
+            CraftSkill(), EatSkill(), ExploreSkill(), ShelterSkill(),
+            HuntSkill(), MineIronSkill(), FarmSkill(), SleepSkill(), MineDiamondsSkill(), FishSkill(),
+        ])
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -150,24 +163,15 @@ class MinecraftEnv(gym.Env):
         self.reward_calculator.reset()
         self.current_step = 0
         self.episode_reward = 0.0
-        self._episode_buffer = []
         self.skill_executor.reset()
 
         if self.sock is None:
             self._connect()
 
         # Tell the bot to reset control state.
-        self._send({"reset": True, "seq": 0})
-        raw = self._recv()
-
-        if raw is None:
-            raise ConnectionError(f"No response from bot at {self.host}:{self.port}")
-
-        obs = build_observation(raw)
-        if obs is None:
-            raise ConnectionError(f"Invalid observation from bridge: {raw.get('error', 'missing obs')}")
-        self._last_obs = obs
-        self._last_raw_obs = raw
+        raw, obs = self._exchange({"reset": True, "seq": 0, "status": self._status("reset")})
+        if self._control_mode(raw) != "bot":
+            raw, obs = self._human_control(raw, obs)
         self.reward_calculator.prev_health = float(obs["self_health"][0])
         self.reward_calculator.prev_inventory_sum = float(obs["inventory"].sum())
         info = self._build_info(raw)
@@ -179,9 +183,7 @@ class MinecraftEnv(gym.Env):
         self.current_step += 1
         action = int(np.clip(action, 0, self.action_space.n - 1))
 
-        # Allow trusted queued commands to override the RL action for one step.
-        self._reply = None
-        action = self._poll_command(action)
+        action = self._coach_override(action)
 
         # Resolve high-level skill actions to low-level commands.
         low_action = action
@@ -194,26 +196,21 @@ class MinecraftEnv(gym.Env):
                     action, self._last_obs, self._last_raw_obs
                 )
 
-        if self.sock:
-            self._send({"action": {**action_index_to_command(low_action), **skill_info.get("command", {})}, "chat": self._reply, "seq": self.current_step})
-            raw = self._recv()
-        else:
-            raw = None
-
-        if raw is None:
-            raise ConnectionError("Bridge disconnected during step")
-
-        obs = build_observation(raw)
-        if obs is None:
-            raise ConnectionError(f"Invalid observation from bridge: {raw.get('error', 'missing obs')}")
-        self._last_obs = obs
-        self._last_raw_obs = raw
+        command = {**action_index_to_command(low_action), **skill_info.get("command", {})}
+        raw, obs = self._exchange({
+            "action": command, "seq": self.current_step,
+            "status": self._status(ACTION_NAMES[low_action], skill_info.get("action")),
+        })
 
         reward_signal = raw.get("reward_signal", {})
         reward = self.reward_calculator.compute(obs, reward_signal) + skill_reward
         self.episode_reward += reward
 
-        terminated = raw.get("terminated", False)
+        # A dashboard user took over: pause the policy until they hand control back.
+        if self._control_mode(raw) != "bot" and not raw.get("terminated"):
+            raw, obs = self._human_control(raw, obs)
+
+        terminated = bool(raw.get("terminated", False))
         truncated = self.current_step >= self.max_episode_steps
 
         info = self._build_info(raw)
@@ -227,27 +224,13 @@ class MinecraftEnv(gym.Env):
         info["hostiles_killed"] = reward_signal.get("hostiles_killed", 0)
         if skill_done:
             info["skill_done"] = True
-
-        # Persist memory.
-        for chat in raw.get("chat_events", [raw.get("chat_event")]):
-            self._record_chat({"chat_event": chat})
-        if terminated:
-            self._record_death(raw)
-
-        if self.replay_buffer is not None:
-            self._episode_buffer.append(
-                {
-                    "step": self.current_step,
-                    "action": action,
-                    "reward": reward,
-                    "health": float(obs["self_health"][0]),
-                    "position": [float(x) for x in obs["self_position"]],
-                }
-            )
-
-        if terminated or truncated:
-            self._flush_episode()
+        if self._demos:
+            info["demonstrations"], self._demos = self._demos, []
         return obs, reward, terminated, truncated, info
+
+    def note_learning(self, stats: Dict[str, Any]) -> None:
+        """Called by the training callback after it learns from demonstrations."""
+        self.learning_stats = stats
 
     def hostile_kill_count(self):
         self._send({"query": "hostile_kills"})
@@ -273,6 +256,86 @@ class MinecraftEnv(gym.Env):
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+    def _exchange(self, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
+        """Send one message and return (raw, obs), waiting out bot reconnects."""
+        deadline = time.monotonic() + BOT_READY_WAIT_S
+        while True:
+            self._send(payload)
+            raw = self._recv()
+            if raw is None:
+                raise ConnectionError(f"No response from bot at {self.host}:{self.port}")
+            if raw.get("error") != "bot_not_ready" or time.monotonic() > deadline:
+                break
+            # The bot is respawning or reconnecting and did not apply the action.
+            time.sleep(1.0)
+        obs = build_observation(raw)
+        if obs is None:
+            raise ConnectionError(f"Invalid observation from bridge: {raw.get('error', 'missing obs')}")
+        self._last_obs = obs
+        self._last_raw_obs = raw
+        return raw, obs
+
+    def _status(self, action_name: str, skill_action: Optional[str] = None) -> Dict[str, Any]:
+        """Trainer state the bot shows on its dashboard."""
+        skill = self.skill_executor.active_skill
+        return {
+            "action": action_name,
+            "skill": skill.name if skill else None,
+            "skill_action": skill_action,
+            "step": self.current_step,
+            "episode_reward": round(self.episode_reward, 3),
+            "demos": self.demo_count,
+            "learning": self.learning_stats,
+            "coach": self._coach_note,
+        }
+
+    def _coach_override(self, action: int) -> int:
+        """Let the AI coach pick a skill when Harvy is stuck; the pick is a demonstration."""
+        if self.coach is None or self._last_obs is None:
+            return action
+        active = self.skill_executor.active_skill
+        advice = self.coach.advise(self._last_obs, self._last_raw_obs, active.name if active else None)
+        if advice is None:
+            return action
+        action, self._coach_note, judged_obs = advice
+        logger.info(self._coach_note)
+        self._demos.append((judged_obs, action))
+        self.demo_count += 1
+        return action
+
+    @staticmethod
+    def _control_mode(raw: Dict[str, Any]) -> str:
+        return (raw.get("control") or {}).get("mode", "bot")
+
+    def _human_control(self, raw: Dict[str, Any], obs: Dict[str, np.ndarray]):
+        """Let the dashboard user drive until they hand control back.
+
+        These ticks are not PPO steps: the policy is paused and earns no reward.
+        Each (observation, action) the human takes is kept as a demonstration
+        for the training callback to imitate. Idle ticks are not recorded, so
+        the bot does not learn to stand still.
+        """
+        # A human interrupts the policy's skill; a mission was started by the
+        # craft skill, which must stay active to see the result.
+        if self._control_mode(raw) != "mission":
+            self.skill_executor.reset()
+        tick = 0
+        while self._control_mode(raw) != "bot" and not raw.get("terminated"):
+            action = human_action(raw["control"].get("keys", []), tick)
+            tick += 1
+            if action is not None:
+                self._demos.append((obs, action))
+                self.demo_count += 1
+            raw, obs = self._exchange({
+                "action": action_index_to_command(action or 0),
+                "seq": self.current_step,
+                "status": self._status(self._control_mode(raw)),
+            })
+            # Keep health/inventory baselines current so the next policy step
+            # is not rewarded for what the human did.
+            self.reward_calculator.compute(obs, raw.get("reward_signal", {}))
+        return raw, obs
+
     def _build_info(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         obs = raw.get("obs", {})
         self_data = obs.get("self", {})
@@ -284,88 +347,3 @@ class MinecraftEnv(gym.Env):
             "inventory_counts": dict(self_data.get("inventory_counts", {})),
             "overridden": raw.get("overridden", False),
         }
-
-    def _record_chat(self, raw: Dict[str, Any]) -> None:
-        chat = raw.get("chat_event")
-        if not chat:
-            return
-        if self.trust_manager is not None:
-            response = self.trust_manager.handle_chat(chat)
-            if response and self.command_queue is not None:
-                self.command_queue.push("chat_response", response, issued_by="bot")
-        elif self.knowledge_base is not None:
-            self.knowledge_base.upsert_player(
-                uuid=chat.get("uuid", chat.get("username", "unknown")),
-                name=chat.get("username", "unknown"),
-                position=chat.get("position"),
-            )
-
-    def _poll_command(self, action: int) -> int:
-        if self.command_queue is None:
-            return action
-        cmd = self.command_queue.pop()
-        if not cmd:
-            return action
-        name = cmd.get("command", "").lower()
-        logger.info("Executing queued command: %s", name)
-        if name == "chat_response":
-            self._reply = cmd["args"]
-        if name == "attack_nearest":
-            return ACTION_NAMES.index("skill_combat")
-        if name == "build_wall":
-            return ACTION_NAMES.index("skill_build")
-        if name in ("stop", "noop"):
-            return 0
-        return action
-
-    def _record_death(self, raw: Dict[str, Any]) -> None:
-        if self.knowledge_base is None:
-            return
-        death_context = raw.get("death_context") or {}
-        self.knowledge_base.record_death(death_context)
-
-    def _flush_episode(self) -> None:
-        if self.replay_buffer is not None and self._episode_buffer:
-            self.replay_buffer.store(
-                self._episode_buffer,
-                self.episode_reward,
-                skill_name="",
-            )
-        self._episode_buffer = []
-
-    def _dummy_observation(self) -> Dict[str, np.ndarray]:
-        space = self.observation_space
-        return {
-            "self_health": np.array([20.0], dtype=np.float32),
-            "self_food": np.array([20.0], dtype=np.float32),
-            "self_armor": np.array([0.0], dtype=np.float32),
-            "self_position": np.array([0.0, 64.0, 0.0], dtype=np.float32),
-            "self_yaw": np.array([0.0], dtype=np.float32),
-            "self_pitch": np.array([0.0], dtype=np.float32),
-            "self_held_item_id": np.array([0.0], dtype=np.float32),
-            "inventory": np.zeros(space.spaces["inventory"].shape[0], dtype=np.float32),
-            "entity_type_ids": np.zeros(MAX_ENTITIES, dtype=np.float32),
-            "entity_distances": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
-            "entity_healths": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
-            "entity_hostiles": np.zeros((MAX_ENTITIES, 1), dtype=np.float32),
-            "entity_positions": np.zeros((MAX_ENTITIES, 3), dtype=np.float32),
-            "voxel_grid": np.zeros(VOXEL_SHAPE, dtype=np.float32),
-            "env_time_of_day": np.array([6000.0], dtype=np.float32),
-            "env_can_see_sky": np.array([1.0], dtype=np.float32),
-            "env_in_water": np.array([0.0], dtype=np.float32),
-            "env_on_ground": np.array([1.0], dtype=np.float32),
-            "env_danger_level": np.array([0.0], dtype=np.float32),
-        }
-
-    def _dummy_info(self) -> Dict[str, Any]:
-        return {
-            "health": 20.0,
-            "food": 20.0,
-            "position": [0.0, 64.0, 0.0],
-            "held_item": "air",
-            "inventory_counts": {},
-            "overridden": False,
-            "connection_lost": True,
-            "termination_reason": "connection_lost",
-        }
-

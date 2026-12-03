@@ -32,8 +32,7 @@ function buildObservation(bot, rewardSignal, overridden, extras = {}) {
     reward_signal: rewardSignal,
     terminated: Boolean(rewardSignal.death),
     overridden: Boolean(overridden),
-    death_context: extras.deathContext || null,
-    chat_events: extras.chatEvents || [],
+    control: extras.control || null,
   };
 }
 
@@ -183,4 +182,10 @@ function round2(v) {
   return Math.round(v * 100) / 100;
 }
 
-module.exports = { buildObservation, isInLava };
+module.exports = {
+  buildObservation,
+  buildSelfObservation,
+  buildNearbyEntities,
+  isInLava,
+  inventoryCounts,
+};

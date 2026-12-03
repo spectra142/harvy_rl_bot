@@ -64,6 +64,7 @@ class CombatSkill(BaseSkill):
     def activate(self) -> None:
         super().activate()
         self.target_index = -1
+        self.last_health = None
         self.damage_dealt = 0.0
         self.damage_taken = 0.0
 
@@ -78,7 +79,7 @@ class CombatSkill(BaseSkill):
         reward = 0.0
 
         health = float(obs["self_health"][0])
-        health_delta = health - self.last_health
+        health_delta = 0.0 if self.last_health is None else health - self.last_health
         self.last_health = health
         if health_delta < 0:
             self.damage_taken += -health_delta
@@ -106,7 +107,7 @@ class CombatSkill(BaseSkill):
         info["distance"] = target["distance"]
 
         # Face target horizontally before attacking.
-        yaw_error = self._yaw_error_to_target(obs, target)
+        yaw_error = self.yaw_error(obs, *obs["entity_positions"][target["index"]][[0, 2]])
         if abs(yaw_error) > 10:
             info["action"] = "face_target"
             return self._turn_left_15 if yaw_error > 0 else self._turn_right_15, reward, False, info
@@ -159,19 +160,3 @@ class CombatSkill(BaseSkill):
             "distance": float(distances[best_idx]),
             "health": float(healths[best_idx]),
         }
-
-    def _yaw_error_to_target(
-        self, obs: Dict[str, np.ndarray], target: Dict[str, Any]
-    ) -> float:
-        """Return signed yaw difference from bot to target (degrees)."""
-        idx = target["index"]
-        dx = float(obs["entity_positions"][idx][0])
-        dz = float(obs["entity_positions"][idx][2])
-        yaw_to_target = np.degrees(np.arctan2(-dx, -dz))
-        self_yaw = float(obs["self_yaw"][0])
-        error = yaw_to_target - self_yaw
-        while error > 180:
-            error -= 360
-        while error < -180:
-            error += 360
-        return error

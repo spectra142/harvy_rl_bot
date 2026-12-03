@@ -22,13 +22,6 @@ class SkillExecutor:
         self.active_skill = None
         self.active_index = -1
 
-    def skill_count(self) -> int:
-        return len(self.skills)
-
-    def skill_action_indices(self) -> List[int]:
-        """Indices the policy uses to select each skill."""
-        return [LOW_LEVEL_ACTION_COUNT + i for i in range(len(self.skills))]
-
     def select_skill(self, action_idx: int, obs: Dict[str, np.ndarray], raw_obs: Dict[str, Any]) -> bool:
         """Activate a skill from a high-level action index."""
         local_idx = action_idx - LOW_LEVEL_ACTION_COUNT
@@ -80,11 +73,3 @@ class SkillExecutor:
 
         return low_action, reward_mod, done, info
 
-    def get_state_features(self) -> np.ndarray:
-        """One-hot active skill + step fraction."""
-        n = len(self.skills)
-        vec = np.zeros(n + 1, dtype=np.float32)
-        if self.active_skill and self.active_index >= 0:
-            vec[self.active_index] = 1.0
-            vec[-1] = min(1.0, self.active_skill.step_count / max(1, self.active_skill.max_steps))
-        return vec

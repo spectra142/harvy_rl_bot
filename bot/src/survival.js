@@ -35,6 +35,7 @@ function checkSurvival(bot) {
     bot.setControlState("jump", true);
     const solid = nearestSolidBlock(bot, pos, 3);
     if (solid && bot.pathfinder) {
+      bot.harvySurvivalGoal = true;
       bot.pathfinder.setGoal(
         new pathfinder.goals.GoalNear(
           solid.position.x,
@@ -53,6 +54,12 @@ function checkSurvival(bot) {
     return { active: true, action: "jump", reason: "near_void" };
   }
 
+  // Drop the lava-escape goal once safe, or the pathfinder keeps steering
+  // the bot and fights the policy's controls.
+  if (bot.harvySurvivalGoal) {
+    bot.harvySurvivalGoal = false;
+    bot.pathfinder?.setGoal(null);
+  }
   return { active: false, action: null, reason: null };
 }
 

@@ -11,7 +11,7 @@ let bot = null;
 let reconnectTimer = null;
 let isShuttingDown = false;
 
-function createBot(config, onSpawn, onDeath) {
+function createBot(config, onSpawn) {
   if (bot) {
     try {
       bot.removeAllListeners();
@@ -32,9 +32,19 @@ function createBot(config, onSpawn, onDeath) {
   });
 
   bot.loadPlugin(pathfinder.pathfinder);
+  // The server sends a hash of the world seed; it tells two worlds on one address apart.
+  bot._client.once("login", (packet) => {
+    bot.harvyWorldSeed = String(packet.worldState?.hashedSeed ?? packet.hashedSeed ?? "unknown");
+  });
 
   bot.once("login", () => {
     console.log(`[bot] logged in as ${bot.username} on ${bot.version}`);
+    // minecraft-data 3.119 files ores, metal blocks and obsidian under a tag with no
+    // pickaxe speeds, so mineflayer digs them at hand speed (75 s for obsidian with a
+    // diamond pickaxe) and missions time out. They are all pickaxe blocks.
+    for (const block of bot.registry.blocksArray) {
+      if (block.material === "incorrect_for_wooden_tool") block.material = "mineable/pickaxe";
+    }
   });
 
   bot.once("spawn", () => {
@@ -43,21 +53,18 @@ function createBot(config, onSpawn, onDeath) {
     if (onSpawn) onSpawn(bot);
   });
 
-  bot.on("death", () => {
-    console.log("[bot] died");
-    if (onDeath) onDeath();
-  });
+  bot.on("death", () => console.log("[bot] died"));
 
   bot.on("kicked", (reason) => {
     console.log("[bot] kicked:", reason);
-    scheduleReconnect(config, onSpawn, onDeath);
+    scheduleReconnect(config, onSpawn);
   });
 
   bot.on("end", () => {
     bot.harvyReady = false;
     console.log("[bot] disconnected");
     if (!isShuttingDown) {
-      scheduleReconnect(config, onSpawn, onDeath);
+      scheduleReconnect(config, onSpawn);
     }
   });
 
@@ -72,13 +79,13 @@ function getBot() {
   return bot;
 }
 
-function scheduleReconnect(config, onSpawn, onDeath) {
+function scheduleReconnect(config, onSpawn) {
   if (isShuttingDown || reconnectTimer) return;
   console.log("[bot] reconnecting in 5s...");
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (!isShuttingDown) {
-      createBot(config, onSpawn, onDeath);
+      createBot(config, onSpawn);
     }
   }, 5000);
 }

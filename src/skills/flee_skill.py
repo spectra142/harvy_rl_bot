@@ -3,7 +3,6 @@
 Turns away from the nearest hostile and runs until safe or max steps.
 """
 
-import math
 from typing import Any, Dict, Tuple
 
 import numpy as np
@@ -49,7 +48,7 @@ class FleeSkill(BaseSkill):
         # Run directly away from the threat.
         dx = -target["dx"]
         dz = -target["dz"]
-        yaw_error = self._yaw_error_to_vector(obs, dx, dz)
+        yaw_error = self.yaw_error(obs, dx, dz)
 
         if abs(yaw_error) > 15:
             info["action"] = "face_away"
@@ -84,13 +83,3 @@ class FleeSkill(BaseSkill):
             "dx": float(positions[best_idx][0]),
             "dz": float(positions[best_idx][2]),
         }
-
-    def _yaw_error_to_vector(self, obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
-        yaw_to_target = math.degrees(math.atan2(-dx, -dz))
-        self_yaw = float(obs["self_yaw"][0])
-        error = yaw_to_target - self_yaw
-        while error > 180:
-            error -= 360
-        while error < -180:
-            error += 360
-        return error

@@ -1,12 +1,9 @@
 """Tests for the low-level action space."""
 
-import json
-
 from env.action_space import (
     ACTION_NAMES,
     ACTION_COUNT,
     action_index_to_command,
-    action_index_to_json,
     get_action_space,
 )
 
@@ -36,15 +33,6 @@ def test_turn_right_45():
 def test_hotbar_5():
     cmd = action_index_to_command(ACTION_NAMES.index("hotbar_5"))
     assert cmd["hotbar"] == 4
-
-
-def test_json_roundtrip():
-    s = action_index_to_json(ACTION_NAMES.index("jump_forward"))
-    cmd = json.loads(s)
-    assert cmd["forward"] == 1
-    assert cmd["jump"] == 1
-    assert cmd["place_block"] == 0
-    assert cmd["eat"] == 0
 
 
 def test_place_block_distinct_from_use():

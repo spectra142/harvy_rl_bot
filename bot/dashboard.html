@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harvy Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1214; --panel: #171b1e; --panel-2: #1f2427; --line: #2c3337;
+    --text: #e6eaec; --muted: #8d989e; --accent: #5fd38d; --accent-ink: #08130c;
+    --human: #f2b84b; --human-ink: #1c1402; --danger: #ef6a5b; --info: #6aa8f0;
+    --radius: 10px; color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f3f5f6; --panel: #ffffff; --panel-2: #eef1f2; --line: #d6dcdf;
+      --text: #15191b; --muted: #5d686e; --accent: #1f9d55; --accent-ink: #ffffff;
+      --human: #b7790d; --human-ink: #ffffff; --danger: #c8402f; --info: #2f6fc2;
+      color-scheme: light;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    padding: 14px 16px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 17px; margin: 0 auto 0 0; letter-spacing: .02em; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--panel-2); color: var(--muted); font-size: 12px; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .pill.on { color: var(--text); }
+  .pill.on::before { background: var(--accent); }
+  main {
+    display: grid; gap: 12px; padding: 12px 16px 24px; max-width: 1180px; margin: 0 auto;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+
+  /* Driver */
+  .driver { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; }
+  .driver-state { flex: 1 1 260px; }
+  #driver-label { font-size: 22px; font-weight: 650; margin: 0; }
+  #driver-detail { color: var(--muted); margin: 2px 0 0; }
+  .driver.human #driver-label { color: var(--human); }
+  .driver.bot #driver-label { color: var(--accent); }
+  .meter { height: 4px; background: var(--panel-2); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--human); transition: width .2s linear; }
+  .switch { display: flex; align-items: center; gap: 10px; background: none; border: 0; color: var(--text); font: inherit; cursor: pointer; padding: 4px; border-radius: 8px; }
+  .switch .track { width: 46px; height: 26px; border-radius: 13px; background: var(--human); position: relative; transition: background .15s; }
+  .switch .thumb { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  .switch[aria-checked="true"] .track { background: var(--accent); }
+  .switch[aria-checked="true"] .thumb { transform: translateX(20px); }
+  .switch:focus-visible, .key:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+
+  /* Controls */
+  .key-groups { display: grid; gap: 12px; }
+  .key-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .key-group > span { width: 52px; color: var(--muted); font-size: 12px; }
+  .key {
+    min-width: 44px; min-height: 44px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+    display: inline-flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.15;
+    touch-action: none; user-select: none;
+  }
+  .key kbd { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .key small { color: var(--muted); font-size: 10px; }
+  .key[aria-pressed="true"] { background: var(--human); color: var(--human-ink); border-color: var(--human); }
+  .key[aria-pressed="true"] small { color: inherit; }
+  .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+  .hint.warn { color: var(--human); }
+
+  /* Status */
+  .bars { display: grid; gap: 8px; margin-bottom: 12px; }
+  .bar-row { display: grid; grid-template-columns: 56px 1fr 44px; align-items: center; gap: 8px; font-size: 12px; }
+  .bar { height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; border-radius: 4px; transition: width .2s; }
+  #health-bar { background: var(--danger); }
+  #food-bar { background: var(--human); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 13px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .hotbar { display: grid; grid-template-columns: repeat(9, 1fr); gap: 4px; margin-top: 12px; }
+  .slot { aspect-ratio: 1; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); font-size: 9px; padding: 2px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; color: var(--muted); }
+  .slot b { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slot.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+
+  /* Radar */
+  .radar-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  canvas { width: 100%; max-width: 300px; aspect-ratio: 1; }
+  .legend { display: flex; gap: 12px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+
+  /* Learning */
+  .stat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .stat { background: var(--panel-2); border-radius: 8px; padding: 8px 10px; }
+  .stat span { display: block; color: var(--muted); font-size: 11px; }
+  .stat b { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--panel-2); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+  .chip b { font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); font-size: 13px; margin: 0; }
+  /* 3D view */
+  .viewer { aspect-ratio: 16 / 9; width: 100%; border: 0; border-radius: 8px; background: var(--panel-2); display: block; }
+  .viewer-wrap { position: relative; }
+  .look-pad { position: absolute; inset: 0; border-radius: 8px; cursor: crosshair; display: flex; align-items: flex-end; justify-content: center; }
+  .look-pad:focus-visible { outline: 2px solid var(--accent, #4ade80); }
+  .look-hint { margin-bottom: 10px; padding: 4px 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 12px; }
+  .look-pad.locked .look-hint { display: none; }
+  .look-pad.locked::after { content: "+"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #fff; font-size: 24px; text-shadow: 0 0 3px #000; }
+
+  /* Mission */
+  form.mission, .mission.quick { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  form.mission input { min-height: 40px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; padding: 0 10px; }
+  form.mission input[name=item] { flex: 1 1 160px; min-width: 0; }
+  form.mission input[name=count], form.mission input[type=number][name=x],
+  form.mission input[name=y], form.mission input[name=z] { width: 72px; }
+  form.mission input[name=player] { flex: 1 1 160px; min-width: 0; }
+  .btn { min-height: 40px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer; }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .btn:focus-visible, form.mission input:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+  #mission-status { margin: 0 0 8px; font-weight: 600; }
+  #mission-status.failed { color: var(--danger); }
+  #mission-status.done { color: var(--accent); }
+  ol.plan { margin: 0; padding-left: 22px; font-size: 13px; display: grid; gap: 3px; }
+  ol.plan li:first-child { color: var(--human); font-weight: 600; }
+
+  /* Activity */
+  ol.feed { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; font-size: 13px; display: grid; gap: 4px; }
+  ol.feed time { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 8px; font-size: 12px; }
+  .driver.mission #driver-label { color: var(--info); }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Harvy</h1>
+  <span class="pill" id="pill-bot">Bot offline</span>
+  <span class="pill" id="pill-trainer">Trainer offline</span>
+</header>
+
+<main>
+  <section class="wide driver bot" id="driver" aria-live="polite">
+    <div class="driver-state">
+      <p id="driver-label">Bot is driving</p>
+      <p id="driver-detail">Press any control key to take over.</p>
+      <div class="meter" aria-hidden="true"><div id="takeover-meter"></div></div>
+    </div>
+    <button class="switch" id="autopilot" role="switch" aria-checked="true">
+      <span class="track"><span class="thumb"></span></span>
+      <span>Autopilot</span>
+    </button>
+  </section>
+
+  <section class="wide" id="viewer-section" hidden>
+    <h2>Live view</h2>
+    <div class="viewer-wrap">
+      <iframe class="viewer" id="viewer" title="Harvy's first-person view" loading="lazy"></iframe>
+      <div class="look-pad" id="look-pad" tabindex="0" role="button" aria-label="Look around with the mouse">
+        <span class="look-hint">Click to look with the mouse · left click mine/attack · right click place · Esc to stop</span>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Controls</h2>
+    <div class="key-groups" id="keys"></div>
+    <p class="hint" id="controls-hint">Hold keys on your keyboard, or press and hold the buttons.</p>
+  </section>
+
+  <section>
+    <h2>Status</h2>
+    <div class="bars">
+      <div class="bar-row"><span>Health</span><div class="bar"><div id="health-bar"></div></div><span id="health">–</span></div>
+      <div class="bar-row"><span>Food</span><div class="bar"><div id="food-bar"></div></div><span id="food">–</span></div>
+    </div>
+    <dl>
+      <dt>Position</dt><dd id="position">–</dd>
+      <dt>Facing</dt><dd id="facing">–</dd>
+      <dt>Holding</dt><dd id="held">–</dd>
+    </dl>
+    <div class="hotbar" id="hotbar"></div>
+  </section>
+
+  <section>
+    <h2>Mission</h2>
+    <form class="mission" id="mission-form">
+      <input name="item" list="item-ideas" placeholder="Item, e.g. iron_pickaxe" aria-label="Item to get" autocomplete="off" required>
+      <input name="count" type="number" min="1" max="576" value="1" aria-label="How many">
+      <button class="btn primary" type="submit">Get it</button>
+      <button class="btn" type="button" id="mission-stop">Stop</button>
+      <datalist id="item-ideas">
+        <option value="wooden_pickaxe"><option value="stone_pickaxe"><option value="iron_pickaxe">
+        <option value="crafting_table"><option value="furnace"><option value="torch"><option value="bread">
+        <option value="iron_sword"><option value="string"><option value="cooked_beef">
+        <option value="food"><option value="diamond"><option value="cooked_cod">
+      </datalist>
+    </form>
+    <form class="mission" id="goto-form">
+      <input name="x" type="number" step="any" placeholder="x" aria-label="X coordinate" required>
+      <input name="y" type="number" step="any" placeholder="y" aria-label="Y coordinate" required>
+      <input name="z" type="number" step="any" placeholder="z" aria-label="Z coordinate" required>
+      <button class="btn" type="submit">Go there</button>
+    </form>
+    <form class="mission" id="follow-form">
+      <input name="player" placeholder="Player name" aria-label="Player to follow" autocomplete="off" required>
+      <button class="btn" type="submit">Follow</button>
+      <button class="btn" type="submit" name="mode" value="guard">Guard</button>
+    </form>
+    <div class="mission quick">
+      <button class="btn" type="button" data-action="sethome">Set home here</button>
+      <button class="btn" type="button" data-action="home">Go home</button>
+      <button class="btn" type="button" data-action="sleep">Sleep</button>
+      <button class="btn" type="button" data-action="store">Store items</button>
+      <button class="btn" type="button" data-action="build">Build home</button>
+    </div>
+    <p class="hint" id="home-line">No home set.</p>
+    <p class="hint" id="run-line"></p>
+    <p id="mission-status">No mission. Name an item and Harvy plans how to get it from what it has.</p>
+    <ol class="plan" id="mission-plan"></ol>
+  </section>
+
+  <section>
+    <h2>Activity</h2>
+    <ol class="feed" id="activity"><li class="empty">Nothing yet.</li></ol>
+  </section>
+
+  <section class="radar-wrap">
+    <h2 style="align-self:flex-start">Nearby · 32 blocks</h2>
+    <canvas id="radar" width="600" height="600" role="img" aria-label="Map of nearby entities"></canvas>
+    <div class="legend"><span><i style="background:var(--danger)"></i>Hostile</span><span><i style="background:var(--info)"></i>Player</span><span><i style="background:var(--muted)"></i>Other</span></div>
+  </section>
+
+  <section>
+    <h2>Policy &amp; learning</h2>
+    <div class="stat-grid">
+      <div class="stat"><span>Doing now</span><b id="action">–</b></div>
+      <div class="stat"><span>Episode step</span><b id="step">–</b></div>
+      <div class="stat"><span>Episode reward</span><b id="reward">–</b></div>
+      <div class="stat"><span>Your actions recorded</span><b id="demos">0</b></div>
+    </div>
+    <p class="hint" id="learning">Take over and drive. When you hand control back, Harvy practises what you did.</p>
+  </section>
+
+  <section>
+    <h2>Inventory</h2>
+    <div class="chips" id="inventory"><p class="empty">Empty</p></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const pretty = (name) => (name || "").replace(/_/g, " ");
+
+// Keyboard code -> control key. Python maps held keys onto the bot's own actions.
+const GROUPS = [
+  ["Move", [["KeyW", "forward", "W", "fwd"], ["KeyA", "left", "A", "left"], ["KeyS", "back", "S", "back"],
+            ["KeyD", "right", "D", "right"], ["Space", "jump", "Spc", "jump"], ["ShiftLeft", "sprint", "Shift", "sprint"]]],
+  ["Look", [["ArrowLeft", "turn_left", "←", "turn"], ["ArrowRight", "turn_right", "→", "turn"],
+            ["ArrowUp", "look_up", "↑", "up"], ["ArrowDown", "look_down", "↓", "down"]]],
+  ["Act",  [["KeyF", "attack", "F", "attack"], ["KeyR", "mine", "R", "mine"], ["KeyE", "use", "E", "use"],
+            ["KeyQ", "place", "Q", "place"], ["KeyC", "eat", "C", "eat"]]],
+  ["Hotbar", [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`Digit${n}`, `hotbar_${n}`, String(n), "slot"])],
+];
+const CODE_TO_KEY = { ShiftRight: "sprint" };
+const buttons = {};
+for (const [label, keys] of GROUPS) {
+  const row = document.createElement("div");
+  row.className = "key-group";
+  row.innerHTML = `<span>${label}</span>`;
+  for (const [code, key, cap, sub] of keys) {
+    CODE_TO_KEY[code] = key;
+    const b = document.createElement("button");
+    b.className = "key";
+    b.setAttribute("aria-pressed", "false");
+    b.setAttribute("aria-label", `${pretty(key)} (${cap})`);
+    b.innerHTML = `<kbd>${cap}</kbd><small>${sub}</small>`;
+    b.addEventListener("pointerdown", (e) => { b.setPointerCapture(e.pointerId); press(key, "ptr"); });
+    for (const ev of ["pointerup", "pointercancel"]) b.addEventListener(ev, () => release(key, "ptr"));
+    buttons[key] = b;
+    row.appendChild(b);
+  }
+  $("keys").appendChild(row);
+}
+
+// Held keys from keyboard and pointer, sent on change and refreshed every 250 ms
+// (the bot drops keys it has not heard about for a second).
+const held = new Map();
+function press(key, src) { held.set(key, (held.get(key) || new Set()).add(src)); sync(); }
+function release(key, src) {
+  const s = held.get(key);
+  if (s) { s.delete(src); if (!s.size) held.delete(key); }
+  sync();
+}
+function releaseAll() { held.clear(); sync(); }
+let lastSent = "";
+function sync(force) {
+  const keys = [...held.keys()].sort();
+  for (const [key, b] of Object.entries(buttons)) b.setAttribute("aria-pressed", String(held.has(key)));
+  const body = JSON.stringify({ keys });
+  if (!force && body === lastSent) return;
+  lastSent = body;
+  post("/input", body);
+}
+setInterval(() => { if (held.size) sync(true); }, 250);
+function post(path, body) {
+  fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(() => {});
+}
+
+const typing = (e) => e.target.matches && e.target.matches("input, textarea");
+addEventListener("keydown", (e) => {
+  const key = CODE_TO_KEY[e.code];
+  if (!key || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
+  e.preventDefault();
+  if (!e.repeat) press(key, "kbd");
+});
+addEventListener("keyup", (e) => { const key = CODE_TO_KEY[e.code]; if (key) release(key, "kbd"); });
+
+// Mouse look over the live view: click to grab the pointer, Esc to let go.
+const pad = $("look-pad");
+const DEGREES_PER_PIXEL = 0.15;
+const MOUSE_KEYS = { 0: ["attack", "mine"], 2: ["place"] };
+let lookX = 0, lookY = 0;
+const locked = () => document.pointerLockElement === pad;
+pad.addEventListener("click", () => { if (!locked()) pad.requestPointerLock(); });
+pad.addEventListener("keydown", (e) => { if (e.key === "Enter" && !locked()) pad.requestPointerLock(); });
+document.addEventListener("pointerlockchange", () => {
+  pad.classList.toggle("locked", locked());
+  if (!locked()) Object.values(MOUSE_KEYS).flat().forEach((key) => release(key, "mouse"));
+});
+pad.addEventListener("mousemove", (e) => { if (locked()) { lookX += e.movementX; lookY += e.movementY; } });
+pad.addEventListener("mousedown", (e) => { if (locked()) (MOUSE_KEYS[e.button] || []).forEach((key) => press(key, "mouse")); });
+pad.addEventListener("mouseup", (e) => (MOUSE_KEYS[e.button] || []).forEach((key) => release(key, "mouse")));
+pad.addEventListener("contextmenu", (e) => e.preventDefault());
+setInterval(() => {
+  if (!lookX && !lookY) return;
+  post("/look", JSON.stringify({ yaw: -lookX * DEGREES_PER_PIXEL, pitch: -lookY * DEGREES_PER_PIXEL }));
+  lookX = lookY = 0;
+}, 50);
+
+async function startMission(e, body) {
+  e.preventDefault();
+  const res = await fetch("/mission", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body) }).catch(() => null);
+  if (res && !res.ok) showMission({ status: "failed", message: await res.text(), plan: [] });
+  document.activeElement.blur();
+}
+$("mission-form").addEventListener("submit", (e) => {
+  const f = new FormData(e.target);
+  startMission(e, { item: f.get("item"), count: Number(f.get("count")) });
+});
+$("goto-form").addEventListener("submit", (e) => {
+  const f = new FormData(e.target);
+  startMission(e, { goto: ["x", "y", "z"].map((k) => Number(f.get(k))) });
+});
+$("follow-form").addEventListener("submit", (e) => {
+  const mode = e.submitter?.value === "guard" ? "guard" : "follow";
+  startMission(e, { [mode]: new FormData(e.target).get("player") });
+});
+for (const button of document.querySelectorAll("[data-action]")) {
+  button.addEventListener("click", (e) => startMission(e, { [button.dataset.action]: true }));
+}
+$("mission-stop").addEventListener("click", () => post("/mission", JSON.stringify({ stop: true })));
+
+function showMission(m) {
+  const status = $("mission-status");
+  status.className = m ? m.status : "";
+  status.textContent = !m ? "No mission. Name an item and Harvy plans how to get it from what it has."
+    : m.status === "running" ? `Mission: ${m.label} · now: ${m.message}` : m.message;
+  $("mission-plan").innerHTML = m && m.status === "running" ? m.plan.map((step) => `<li>${esc(step)}</li>`).join("") : "";
+}
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+addEventListener("blur", releaseAll);
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+
+$("autopilot").addEventListener("click", () => {
+  const on = $("autopilot").getAttribute("aria-checked") !== "true";
+  $("autopilot").setAttribute("aria-checked", String(on));
+  post("/autopilot", JSON.stringify({ on }));
+});
+
+// Live state
+const events = new EventSource("/events");
+events.onmessage = (e) => render(JSON.parse(e.data));
+events.onerror = () => {
+  setPill("pill-bot", false, "Dashboard disconnected");
+  setPill("pill-trainer", false, "Trainer offline");
+};
+
+function setPill(id, on, text) { const p = $(id); p.classList.toggle("on", on); p.textContent = text; }
+function compass(yaw) {
+  // Mineflayer yaw: 0 = north (-Z), increasing counter-clockwise.
+  const dirs = ["N", "NW", "W", "SW", "S", "SE", "E", "NE"];
+  return `${dirs[Math.round((((yaw % 360) + 360) % 360) / 45) % 8]} (${yaw.toFixed(0)}°)`;
+}
+
+let takeoverTotal = 5;
+let lastActivity = "";
+function render({ control, trainer, bot, mission, activity, viewer_port, home, run }) {
+  $("home-line").textContent = home ? `Home: ${home.x} ${home.y} ${home.z}` : "No home set.";
+  $("run-line").textContent = run ? `Dragon run: ${run.milestones.length} milestones` +
+    (run.milestones.length ? ` (latest: ${pretty(run.milestones[run.milestones.length - 1])})` : "") +
+    (run.next ? ` · next: ${run.next}` : "") : "";
+  setPill("pill-bot", Boolean(bot), bot ? `Bot online · ${bot.username}` : "Bot offline");
+  setPill("pill-trainer", Boolean(trainer), trainer ? "Trainer connected" : "Trainer offline");
+
+  // Driver
+  const human = control.mode !== "bot";
+  const onMission = mission?.status === "running";
+  $("driver").className = `wide driver ${human ? "human" : onMission ? "mission" : "bot"}`;
+  $("autopilot").setAttribute("aria-checked", String(control.autopilot));
+  if (control.mode === "manual") {
+    $("driver-label").textContent = "You're driving";
+    $("driver-detail").textContent = "Autopilot is off. Turn it on to give control back.";
+  } else if (control.mode === "takeover") {
+    takeoverTotal = Math.max(takeoverTotal, control.takeover_remaining);
+    $("driver-label").textContent = "You're driving";
+    $("driver-detail").textContent = `Back to Harvy in ${control.takeover_remaining.toFixed(1)}s without input.`;
+  } else if (onMission) {
+    $("driver-label").textContent = "Harvy is on a mission";
+    $("driver-detail").textContent = `${mission.message}. Press any control key to take over (this stops the mission).`;
+  } else {
+    $("driver-label").textContent = trainer ? "Harvy is driving" : "Harvy is idle";
+    $("driver-detail").textContent = "Press any control key to take over, or turn autopilot off.";
+  }
+  $("takeover-meter").style.width = control.mode === "takeover" ? `${(100 * control.takeover_remaining) / takeoverTotal}%` : "0";
+  const hint = $("controls-hint");
+  hint.classList.toggle("warn", !trainer);
+  hint.textContent = trainer
+    ? "Hold keys on your keyboard, or press and hold the buttons."
+    : "Controls need the trainer running (src/train.py); it applies your input each tick.";
+
+  // Policy & learning
+  $("action").textContent = onMission ? "mission"
+    : trainer ? pretty(trainer.skill ? `${trainer.skill} skill${trainer.skill_action ? ` · ${trainer.skill_action}` : ""}` : trainer.action) || "–" : "–";
+  $("step").textContent = trainer?.step ?? "–";
+  $("reward").textContent = trainer?.episode_reward != null ? trainer.episode_reward.toFixed(2) : "–";
+  $("demos").textContent = trainer?.demos ?? 0;
+  const l = trainer?.learning;
+  $("learning").textContent = l
+    ? `Last lesson: practised ${l.session} of your actions (${l.demos} kept), ${l.updates} updates, imitation loss ${l.loss}.`
+    : "Take over and drive. When you hand control back, Harvy practises what you did.";
+
+  showMission(mission);
+  const feed = JSON.stringify(activity);
+  if (feed !== lastActivity) {
+    lastActivity = feed;
+    $("activity").innerHTML = activity.length
+      ? activity.map((a) => `<li><time>${new Date(a.t).toLocaleTimeString()}</time>${esc(a.text)}</li>`).join("")
+      : '<li class="empty">Nothing yet.</li>';
+  }
+  const viewer = $("viewer");
+  $("viewer-section").hidden = !(bot && viewer_port);
+  if (bot && viewer_port && !viewer.src) viewer.src = `http://${location.hostname}:${viewer_port}/`;
+  if (!bot) viewer.removeAttribute("src");
+
+  // Status
+  if (!bot) return drawRadar(null);
+  $("health").textContent = bot.health.toFixed(0);
+  $("food").textContent = bot.food.toFixed(0);
+  $("health-bar").style.width = `${(bot.health / 20) * 100}%`;
+  $("food-bar").style.width = `${(bot.food / 20) * 100}%`;
+  $("position").textContent = bot.position.map((v) => v.toFixed(1)).join(", ");
+  $("facing").textContent = compass(bot.yaw);
+  $("held").textContent = bot.held_item === "air" ? "nothing" : pretty(bot.held_item);
+  $("hotbar").innerHTML = bot.hotbar.map((item, i) =>
+    `<div class="slot${i === bot.selected_slot ? " selected" : ""}" title="${esc(pretty(item)) || "empty"}"><span>${i + 1}</span><b>${esc(pretty(item))}</b></div>`).join("");
+  const inv = Object.entries(bot.inventory_counts).sort((a, b) => b[1] - a[1]);
+  $("inventory").innerHTML = inv.length
+    ? inv.map(([n, c]) => `<span class="chip">${esc(pretty(n))} <b>${c}</b></span>`).join("")
+    : '<p class="empty">Empty</p>';
+  drawRadar(bot);
+}
+
+function drawRadar(bot) {
+  const c = $("radar"), g = c.getContext("2d"), css = getComputedStyle(document.documentElement);
+  const col = (v) => css.getPropertyValue(v).trim();
+  const R = c.width / 2, scale = R / 32;
+  g.clearRect(0, 0, c.width, c.height);
+  g.strokeStyle = col("--line"); g.lineWidth = 2;
+  for (const r of [8, 16, 24, 32]) { g.beginPath(); g.arc(R, R, r * scale - 1, 0, Math.PI * 2); g.stroke(); }
+  g.fillStyle = col("--muted"); g.font = "22px system-ui"; g.textAlign = "center"; g.fillText("N", R, 26);
+  if (!bot) return;
+  for (const e of bot.entities) {
+    const [dx, , dz] = e.relative_position;
+    if (Math.hypot(dx, dz) > 32) continue;
+    g.fillStyle = e.hostile ? col("--danger") : e.type === "player" ? col("--info") : col("--muted");
+    g.beginPath(); g.arc(R + dx * scale, R + dz * scale, e.hostile ? 9 : 7, 0, Math.PI * 2); g.fill();
+  }
+  // Bot: forward vector for Mineflayer yaw is (-sin yaw, -cos yaw) in (x, z).
+  const yaw = (bot.yaw * Math.PI) / 180, fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  g.fillStyle = col("--accent");
+  g.beginPath();
+  g.moveTo(R + fx * 22, R + fz * 22);
+  g.lineTo(R - fz * 11 - fx * 10, R + fx * 11 - fz * 10);
+  g.lineTo(R + fz * 11 - fx * 10, R - fx * 11 - fz * 10);
+  g.closePath(); g.fill();
+}
+drawRadar(null);
+</script>
+</body>
+</html>

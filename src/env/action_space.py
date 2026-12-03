@@ -3,9 +3,8 @@
 Includes low-level actions plus skill-selection actions.
 """
 
-import json
 import gymnasium as gym
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 # Low-level actions.
 LOW_LEVEL_ACTION_NAMES = [
@@ -25,13 +24,13 @@ LOW_LEVEL_ACTION_NAMES = [
     "turn_right_45",
     "look_up_15",
     "look_down_15",
-    # Interaction (14-17)
+    # Interaction (14-18)
     "attack",
     "mine",
     "use",
     "place_block",
     "eat",
-    # Hotbar (17-25)
+    # Hotbar (19-27)
     "hotbar_1",
     "hotbar_2",
     "hotbar_3",
@@ -46,11 +45,23 @@ LOW_LEVEL_ACTION_NAMES = [
 LOW_LEVEL_ACTION_COUNT = len(LOW_LEVEL_ACTION_NAMES)
 
 # Skill actions appended after low-level actions.
+# Order must match the skill list in MinecraftEnv. Adding a skill changes the
+# action space, so older checkpoints cannot be loaded.
 SKILL_ACTION_NAMES = [
     "skill_combat",
     "skill_build",
     "skill_gather",
     "skill_flee",
+    "skill_craft",
+    "skill_eat",
+    "skill_explore",
+    "skill_shelter",
+    "skill_hunt",
+    "skill_mine_iron",
+    "skill_farm",
+    "skill_sleep",
+    "skill_mine_diamonds",
+    "skill_fish",
 ]
 
 SKILL_ACTION_COUNT = len(SKILL_ACTION_NAMES)
@@ -62,74 +73,41 @@ def is_skill_action(action_idx: int) -> bool:
     return action_idx >= LOW_LEVEL_ACTION_COUNT
 
 
-def skill_action_name(action_idx: int) -> str:
-    if not is_skill_action(action_idx):
-        return ""
-    return SKILL_ACTION_NAMES[action_idx - LOW_LEVEL_ACTION_COUNT]
+# Fields each low-level action sets on top of the all-zero noop command.
+_ACTION_FIELDS = {
+    "noop": {},
+    "move_forward": {"forward": 1},
+    "move_back": {"back": 1},
+    "strafe_left": {"left": 1},
+    "strafe_right": {"right": 1},
+    "jump": {"jump": 1},
+    "jump_forward": {"forward": 1, "jump": 1},
+    "sprint_forward": {"forward": 1, "sprint": 1},
+    "turn_left_15": {"yaw_delta": 15},
+    "turn_right_15": {"yaw_delta": -15},
+    "turn_left_45": {"yaw_delta": 45},
+    "turn_right_45": {"yaw_delta": -45},
+    "look_up_15": {"pitch_delta": 15},
+    "look_down_15": {"pitch_delta": -15},
+    "attack": {"attack": 1},
+    "mine": {"mine": 1},
+    "use": {"use": 1},
+    "place_block": {"place_block": 1},
+    "eat": {"eat": 1},
+    **{f"hotbar_{i}": {"hotbar": i - 1} for i in range(1, 10)},
+}
 
 
 def action_index_to_command(action_idx: int) -> Dict[str, Any]:
     """Convert a discrete action index to the low-level JSON command.
 
-    For skill actions, returns a noop command; the skill executor resolves the
-    actual low-level action.
+    Skill actions (and out-of-range indices) return a noop; the skill executor
+    resolves the actual low-level action.
     """
     action_idx = int(action_idx)
-    if action_idx < 0 or action_idx >= ACTION_COUNT:
-        action_idx = 0
-
-    # Skill selection: emit noop; executor will override.
-    if is_skill_action(action_idx):
+    if action_idx < 0 or action_idx >= LOW_LEVEL_ACTION_COUNT:
         return _noop_command()
-
-    name = ACTION_NAMES[action_idx]
-    cmd = _noop_command()
-
-    if name == "noop":
-        pass
-    elif name == "move_forward":
-        cmd["forward"] = 1
-    elif name == "move_back":
-        cmd["back"] = 1
-    elif name == "strafe_left":
-        cmd["left"] = 1
-    elif name == "strafe_right":
-        cmd["right"] = 1
-    elif name == "jump":
-        cmd["jump"] = 1
-    elif name == "jump_forward":
-        cmd["forward"] = 1
-        cmd["jump"] = 1
-    elif name == "sprint_forward":
-        cmd["forward"] = 1
-        cmd["sprint"] = 1
-    elif name == "turn_left_15":
-        cmd["yaw_delta"] = 15
-    elif name == "turn_right_15":
-        cmd["yaw_delta"] = -15
-    elif name == "turn_left_45":
-        cmd["yaw_delta"] = 45
-    elif name == "turn_right_45":
-        cmd["yaw_delta"] = -45
-    elif name == "look_up_15":
-        cmd["pitch_delta"] = 15
-    elif name == "look_down_15":
-        cmd["pitch_delta"] = -15
-    elif name == "attack":
-        cmd["attack"] = 1
-    elif name == "mine":
-        cmd["mine"] = 1
-    elif name == "use":
-        cmd["use"] = 1
-    elif name == "place_block":
-        cmd["place_block"] = 1
-    elif name == "eat":
-        cmd["eat"] = 1
-    elif name.startswith("hotbar_"):
-        slot = int(name.split("_")[1]) - 1
-        cmd["hotbar"] = slot
-
-    return cmd
+    return {**_noop_command(), **_ACTION_FIELDS[ACTION_NAMES[action_idx]]}
 
 
 def _noop_command() -> Dict[str, Any]:
@@ -152,10 +130,34 @@ def _noop_command() -> Dict[str, Any]:
     }
 
 
-def action_index_to_json(action_idx: int) -> str:
-    """Return the JSON string to send to the JS bot."""
-    return json.dumps(action_index_to_command(action_idx))
-
-
 def get_action_space() -> gym.spaces.Discrete:
     return gym.spaces.Discrete(ACTION_COUNT)
+
+
+# Dashboard control keys (bot/dashboard.html) -> low-level action names.
+_KEY_ACTIONS = [
+    ("attack", "attack"), ("mine", "mine"), ("use", "use"),
+    ("place", "place_block"), ("eat", "eat"),
+    ("turn_left", "turn_left_15"), ("turn_right", "turn_right_15"),
+    ("look_up", "look_up_15"), ("look_down", "look_down_15"),
+    ("back", "move_back"), ("left", "strafe_left"), ("right", "strafe_right"),
+    *((f"hotbar_{i}", f"hotbar_{i}") for i in range(1, 10)),
+]
+
+
+def human_action(keys, tick: int) -> Optional[int]:
+    """Map held dashboard keys to one low-level action index (None when idle).
+
+    The policy takes one action per tick, so a human holding several keys
+    cycles through them tick by tick. That keeps every demonstration inside
+    the action space the policy can actually imitate.
+    """
+    keys = set(keys)
+    names = [name for key, name in _KEY_ACTIONS if key in keys]
+    if "forward" in keys:
+        names.append("jump_forward" if "jump" in keys else "sprint_forward" if "sprint" in keys else "move_forward")
+    elif "jump" in keys:
+        names.append("jump")
+    if not names:
+        return None
+    return ACTION_NAMES.index(names[tick % len(names)])

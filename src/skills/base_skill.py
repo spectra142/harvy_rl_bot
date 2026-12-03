@@ -5,6 +5,7 @@ actions. The RL agent decides which skill to activate; the skill decides the
 movement/camera/attack/use details for a few ticks.
 """
 
+import math
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Tuple
 
@@ -38,6 +39,8 @@ class BaseSkill(ABC):
     ) -> Tuple[int, float, bool, Dict[str, Any]]:
         """Return (low_level_action_index, reward_modifier, skill_done, info)."""
 
-    def get_state_features(self) -> np.ndarray:
-        """Optional skill-state vector merged into the observation."""
-        return np.zeros(0, dtype=np.float32)
+    @staticmethod
+    def yaw_error(obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
+        """Signed degrees to turn so the bot faces (dx, dz); positive = turn left."""
+        error = math.degrees(math.atan2(-dx, -dz)) - float(obs["self_yaw"][0])
+        return (error + 180) % 360 - 180

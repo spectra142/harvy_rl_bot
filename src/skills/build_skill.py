@@ -5,7 +5,6 @@ moves toward the next target position, faces it, or places a block.
 """
 
 import json
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -88,7 +87,7 @@ class BuildSkill(BaseSkill):
                 return self._noop, 0.0, False, info
         dist = float(np.linalg.norm(target_pos))
         # Face target horizontally.
-        yaw_error = self._yaw_error_to_point(obs, target_pos[0], target_pos[2])
+        yaw_error = self.yaw_error(obs, target_pos[0], target_pos[2])
         if abs(yaw_error) > 10:
             info["action"] = "face"
             return self._turn_left_15 if yaw_error > 0 else self._turn_right_15, -0.01, False, info
@@ -99,13 +98,3 @@ class BuildSkill(BaseSkill):
         info["command"] = {"targetPos": target.tolist(), "material": block["block"]}
         info["action"] = "place"
         return self._place, 0.0, False, info
-
-    def _yaw_error_to_point(self, obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
-        yaw_to_target = math.degrees(math.atan2(-dx, -dz))
-        self_yaw = float(obs["self_yaw"][0])
-        error = yaw_to_target - self_yaw
-        while error > 180:
-            error -= 360
-        while error < -180:
-            error += 360
-        return error

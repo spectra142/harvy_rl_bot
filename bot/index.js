@@ -5,18 +5,31 @@
  *
  * Configuration is loaded from configs/default.yaml by default.
  * You can override any value with environment variables:
- *   MC_HOST, MC_PORT, MC_USERNAME, MC_VERSION, TCP_PORT, HARVY_CONFIG
+ *   MC_HOST, MC_PORT, MC_USERNAME, MC_VERSION, TCP_PORT, HARVY_CONFIG,
+ *   DASHBOARD_HOST, DASHBOARD_PORT, VIEWER_PORT (set a port to 0 to disable it),
+ *   HARVY_OWNER (the Minecraft name whose "harvy ..." chat commands are obeyed)
  */
 
 const fs = require("fs");
+const http = require("http");
+const Module = require("module");
 const path = require("path");
 const yaml = require("js-yaml");
 
 const { createBot, getBot, shutdown } = require("./src/bot");
 const { buildObservation } = require("./src/observations");
 const { BotConnection } = require("./src/connection");
-const { releaseAllControls } = require("./src/actions");
+const { applyAction, releaseAllControls } = require("./src/actions");
 const { HOSTILE_MOBS } = require("./src/constants");
+const { Control, keysToAction } = require("./src/control");
+const { startDashboard } = require("./src/dashboard");
+const { Mission } = require("./src/mission");
+const { startReflexes } = require("./src/reflexes");
+const { parseCommand, runCommand } = require("./src/chat");
+const { getHome, setHome, loadHome } = require("./src/home");
+const { log } = require("./src/activity");
+const { Places } = require("./src/places");
+const { RunJournal } = require("./src/run");
 
 function loadConfig() {
   const configPath =
@@ -34,7 +47,9 @@ function loadConfig() {
     console.warn(`[config] file not found: ${configPath}`);
   }
 
-  const env = fileConfig.environment || {};
+  // The config ships YOUR_..._HERE placeholders; treat them as unset.
+  const env = Object.fromEntries(Object.entries(fileConfig.environment || {}).filter(([, v]) => !/^YOUR_/.test(String(v))));
+  const dash = fileConfig.dashboard || {};
 
   return {
     mc_host: process.env.MC_HOST || env.mc_host || "localhost",
@@ -42,10 +57,23 @@ function loadConfig() {
     mc_username: process.env.MC_USERNAME || env.mc_username || "harvy",
     mc_version: process.env.MC_VERSION || env.mc_version || "1.21.1",
     tcp_port: parseInt(process.env.TCP_PORT || env.port || "9876", 10),
+    dashboard_host: process.env.DASHBOARD_HOST || dash.host || "127.0.0.1",
+    dashboard_port: parseInt(process.env.DASHBOARD_PORT ?? dash.port ?? "8080", 10),
+    takeover_seconds: Number(dash.takeover_seconds ?? 5),
+    viewer_port: parseInt(process.env.VIEWER_PORT ?? dash.viewer_port ?? "3007", 10),
+    // The config ships a placeholder; treat it as "no owner yet".
+    // Play on its own when idle; HARVY_AUTOPLAY=0 turns it off.
+    autoplay: process.env.HARVY_AUTOPLAY ? process.env.HARVY_AUTOPLAY !== "0" : fileConfig.autoplay !== false,
+    owner: process.env.HARVY_OWNER || (/YOUR_/.test(fileConfig.owner?.name || "") ? "" : fileConfig.owner?.name || ""),
   };
 }
 
 const CONFIG = loadConfig();
+const POLICY_MISSION_MS = 120_000;
+const control = new Control(CONFIG.takeover_seconds);
+const places = new Places();
+const run = new RunJournal();
+const mission = new Mission(places);
 
 let connection = null;
 
@@ -61,12 +89,6 @@ const rewardState = {
   died: false,
 };
 
-// Async events that need to be reported with the next observation.
-const pendingEvent = {
-  deathContext: null,
-  chatEvents: [],
-};
-
 function resetRewardState(bot) {
   rewardState.lastHealth = bot.health || 20;
   rewardState.lastFood = bot.food || 20;
@@ -76,8 +98,6 @@ function resetRewardState(bot) {
   rewardState.foodEaten = 0;
   rewardState.hostilesKilled = 0;
   rewardState.died = false;
-  pendingEvent.deathContext = null;
-  pendingEvent.chatEvents.length = 0;
 }
 
 function buildRewardSignal(bot) {
@@ -104,17 +124,55 @@ function buildRewardSignal(bot) {
 }
 
 function buildExtras() {
-  const extras = {
-    deathContext: pendingEvent.deathContext,
-    chatEvents: pendingEvent.chatEvents.splice(0),
+  return { control: controlState() };
+}
+
+// While a mission runs, Python sees "mission" and pauses the policy like a takeover.
+function controlState() {
+  const state = control.observe();
+  if (mission.running && state.mode === "bot") state.mode = "mission";
+  return state;
+}
+
+// prismarine-viewer always listens on every interface and has no host option,
+// so pin its server to the dashboard host while it starts.
+function startViewer(bot) {
+  const listen = http.Server.prototype.listen;
+  http.Server.prototype.listen = function (port, cb) {
+    this.on("error", (err) => console.warn("[viewer]", err.message));
+    return listen.call(this, port, CONFIG.dashboard_host, cb);
   };
-  pendingEvent.deathContext = null;
-  return extras;
+  // Its "canvas" import is never used server-side; a stub avoids a native build.
+  const resolve = Module._resolveFilename;
+  Module._resolveFilename = function (request, ...rest) {
+    return request === "canvas" ? require.resolve("./src/no-canvas") : resolve.call(this, request, ...rest);
+  };
+  try {
+    require("prismarine-viewer").mineflayer(bot, { port: CONFIG.viewer_port, firstPerson: true });
+    bot.once("end", () => bot.viewer?.close());
+  } catch (err) {
+    console.warn("[viewer] failed to start:", err.message);
+  } finally {
+    http.Server.prototype.listen = listen;
+    Module._resolveFilename = resolve;
+  }
+}
+
+/** Each server world gets its own memory folder, so a new world starts the run from zero. */
+function worldDir(host, port, seed) {
+  return path.join(__dirname, "..", "memory", "worlds", `${host}_${port}_${seed}`.replace(/[^\w.-]+/g, "_"));
 }
 
 function onSpawn(bot) {
+  const dir = worldDir(CONFIG.mc_host, CONFIG.mc_port, bot.harvyWorldSeed);
+  places.load(path.join(dir, "places.json"));
+  run.load(path.join(dir, "run.json"));
+  loadHome(path.join(dir, "home.json"));
+  console.log(`[main] memory for this world: ${path.relative(path.join(__dirname, ".."), dir)}`);
+  if (/overworld/.test(bot.game?.dimension || "")) run.record("overworld_spawn_received", bot.entity?.position);
   resetRewardState(bot);
   releaseAllControls(bot);
+  if (CONFIG.viewer_port) startViewer(bot);
 
   const totals = new Map();
   let initialized = false;
@@ -154,48 +212,32 @@ function onSpawn(bot) {
   });
 
   bot.on("death", () => {
+    log("Harvy died");
+    mission.stop("Harvy died");
+    // Reflexes walk back for the dropped items after respawning.
+    if (bot.entity) bot.harvyLastDeath = { position: bot.entity.position.clone(), time: Date.now() };
     rewardState.died = true;
-    pendingEvent.deathContext = {
-      cause: "unknown",
-      killer_uuid: null,
-      killer_name: null,
-      position: bot.entity ? [
-        round2(bot.entity.position.x),
-        round2(bot.entity.position.y),
-        round2(bot.entity.position.z),
-      ] : [0, 0, 0],
-      health: 0,
-      inventory: bot.inventory ? inventorySummary(bot) : {},
-    };
   });
 
   bot.on("chat", (username, message) => {
-    pendingEvent.chatEvents.push({
-      username: username,
-      message: message,
-      position: bot.entity ? [
-        round2(bot.entity.position.x),
-        round2(bot.entity.position.y),
-        round2(bot.entity.position.z),
-      ] : null,
-    });
+    if (CONFIG.owner && username === CONFIG.owner) {
+      const command = parseCommand(message);
+      if (command) {
+        let reply;
+        try {
+          reply = runCommand(command, { bot, username, mission, getHome, setHome });
+          if (mission.running) mission.state.notify = (text) => bot.chat(text);
+        } catch (err) {
+          reply = `Can't: ${err.message}`;
+        }
+        bot.chat(reply);
+      }
+    }
   });
 
   // Observations are sent only in response to Python actions.
   // Reward events are accumulated here and flushed when the connection
   // builds the next observation.
-}
-
-function inventorySummary(bot) {
-  const counts = {};
-  if (!bot.inventory || !bot.inventory.slots) return counts;
-  for (let i = 9; i < bot.inventory.slots.length; i++) {
-    const item = bot.inventory.slots[i];
-    if (item) {
-      counts[item.name] = (counts[item.name] || 0) + item.count;
-    }
-  }
-  return counts;
 }
 
 function round2(v) {
@@ -207,6 +249,7 @@ function main() {
   console.log("  Harvy RL Bot v2");
   console.log(`  MC: ${CONFIG.mc_host}:${CONFIG.mc_port}`);
   console.log(`  TCP: ${CONFIG.tcp_port}`);
+  console.log(`  Dashboard: ${CONFIG.dashboard_port ? `http://${CONFIG.dashboard_host}:${CONFIG.dashboard_port}` : "off"}`);
   console.log("============================================");
 
   connection = new BotConnection(
@@ -223,18 +266,65 @@ function main() {
     },
     getBot
   );
+  // A mission the policy picks pauses training until it ends, so it gets a time
+  // budget; the skill then sees it fail and can learn which jobs pay off in time.
+  connection.onMission = (bot, item, more) => {
+    if (item === "sleep") mission.rest(bot, getHome());
+    else mission.start(bot, item, 1, more, getHome());
+    const started = mission.state;
+    setTimeout(() => {
+      if (mission.state === started && mission.running) mission.stop("the policy's mission ran out of time");
+    }, POLICY_MISSION_MS);
+  };
+  connection.onReset = () => mission.stop("the trainer started a new episode");
   connection.start();
+  // Fight, flee and eat on its own unless you or the policy are driving.
+  // Remember ores, trees, chests and animals seen nearby (this world's places.json).
+  setInterval(() => {
+    const bot = getBot();
+    if (bot?.harvyReady && bot.entity) places.scan(bot);
+  }, 5_000);
+  setInterval(() => places.save(), 30_000);
+  startReflexes({
+    getBot, mission, getHome, autoplay: CONFIG.autoplay, run,
+    someoneDriving: () => control.mode() !== "bot" || (connection.connected() && !mission.running),
+  });
+  // The trainer applies dashboard keys when it runs; without it, nothing else would.
+  let humanWasDriving = false;
+  setInterval(() => {
+    const bot = getBot();
+    if (!bot?.harvyReady || !bot.entity || connection.connected()) return;
+    const driving = control.mode() !== "bot";
+    if (driving) {
+      const action = keysToAction(control.heldKeys());
+      const look = control.takeLook();
+      action.yaw_delta += look.yaw;
+      action.pitch_delta += look.pitch;
+      applyAction(bot, action).catch(() => {});
+    }
+    else if (humanWasDriving) releaseAllControls(bot);
+    humanWasDriving = driving;
+  }, 50);
+  const dashboard = CONFIG.dashboard_port
+    ? startDashboard({
+      host: CONFIG.dashboard_host, port: CONFIG.dashboard_port, viewerPort: CONFIG.viewer_port,
+      control, connection, mission, getBot, getHome, setHome, run,
+    })
+    : null;
 
   createBot(CONFIG, onSpawn);
 
   process.on("SIGINT", () => {
     console.log("\n[main] shutting down");
+    places.save();
+    dashboard?.close();
     connection.close();
     shutdown();
     process.exit(0);
   });
 
   process.on("SIGTERM", () => {
+    dashboard?.close();
     connection.close();
     shutdown();
     process.exit(0);

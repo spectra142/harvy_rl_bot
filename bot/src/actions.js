@@ -8,6 +8,7 @@
  */
 
 const Vec3 = require("vec3");
+const { HOSTILE_MOBS } = require("./constants");
 
 const DEFAULT_ACTION = {
   forward: 0,
@@ -69,16 +70,25 @@ async function applyAction(bot, action) {
     bot.setQuickBarSlot(a.hotbar);
   }
 
+  if (a.center) {
+    await centerOnBlock(bot);
+    return;
+  }
+
   if (a.targetPos) {
     const position = new Vec3(...a.targetPos);
     const block = bot.blockAt(position);
     if (!block || bot.entity.position.distanceTo(position) > 5) return;
     if (a.mine && bot.canDigBlock(block)) {
-      await bot.dig(block).catch(() => {});
+      startDig(bot, block);
     } else if (a.place_block && block.boundingBox === "empty") {
       const item = bot.inventory.items().find(item => item.name === a.material);
       if (!item) return;
-      await bot.equip(item, "hand");
+      try {
+        await bot.equip(item, "hand");
+      } catch {
+        return;
+      }
       for (const face of [new Vec3(0,1,0), new Vec3(1,0,0), new Vec3(-1,0,0),
                           new Vec3(0,0,1), new Vec3(0,0,-1), new Vec3(0,-1,0)]) {
         const ref = bot.blockAt(position.minus(face));
@@ -99,9 +109,7 @@ async function applyAction(bot, action) {
 
   if (a.mine) {
     const block = bot.blockAtCursor(4);
-    if (block && bot.canDigBlock(block)) {
-      bot.dig(block).catch(() => {});
-    }
+    if (block && bot.canDigBlock(block)) startDig(bot, block);
   }
 
   if (a.place_block) {
@@ -118,13 +126,42 @@ async function applyAction(bot, action) {
   }
 }
 
+// Sneak to the middle of the current block so digging below drops the bot
+// straight down (a 0.6-wide player off-centre still stands on the neighbour).
+async function centerOnBlock(bot) {
+  const middle = bot.entity.position.floored().offset(0.5, 0, 0.5);
+  for (let i = 0; i < 30; i++) {
+    const offset = middle.minus(bot.entity.position);
+    if (Math.hypot(offset.x, offset.z) < 0.15) break;
+    await bot.lookAt(middle.offset(0, bot.entity.height, 0), true);
+    bot.setControlState("sneak", true);
+    bot.setControlState("forward", true);
+    await bot.waitForTicks(1);
+  }
+  releaseAllControls(bot);
+}
+
+// Digs run in the background so a slow block never stalls the trainer's tick.
+// Mineflayer cancels the current dig when dig() is called again, so a dig in
+// progress is left alone; one the server never confirms is dropped after
+// DIG_LIMIT_MS (longer than any hand dig of stone or ore) or mining stays blocked.
+const DIG_LIMIT_MS = 20000;
+function startDig(bot, block) {
+  if (bot.targetDigBlock) {
+    if (Date.now() - (bot.harvyDigAt || 0) < DIG_LIMIT_MS) return;
+    bot.stopDigging();
+  }
+  bot.harvyDigAt = Date.now();
+  bot.dig(block).catch(() => {});
+}
+
 function nearestAttackableEntity(bot, maxDistance) {
   if (!bot || !bot.entities) return null;
   let nearest = null;
   let nearestDist = Infinity;
   for (const entity of Object.values(bot.entities)) {
     if (entity === bot.entity) continue;
-    if (!entity.position || !require("./constants").HOSTILE_MOBS.has(entity.name)) continue;
+    if (!entity.position || !HOSTILE_MOBS.has(entity.name)) continue;
     const dist = bot.entity.position.distanceTo(entity.position);
     if (dist < nearestDist && dist <= maxDistance) {
       nearest = entity;
@@ -171,4 +208,4 @@ function eatHeldFood(bot) {
   });
 }
 
-module.exports = { applyAction, releaseAllControls, DEFAULT_ACTION };
+module.exports = { applyAction, releaseAllControls, startDig, DEFAULT_ACTION };

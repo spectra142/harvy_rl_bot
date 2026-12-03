@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "start:bot": "cd bot && node index.js",
-    "check": "node --check bot/index.js && for f in bot/src/*.js; do node --check \"$f\" || exit 1; done",
+    "check": "node --check bot/index.js && for f in bot/src/*.js; do node --check \"$f\" || exit 1; done && node --test bot/test/",
     "test": "bash test.sh"
   }
 }

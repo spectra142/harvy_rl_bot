@@ -11,6 +11,7 @@
 const net = require("net");
 const { applyAction, releaseAllControls } = require("./actions");
 const { checkSurvival } = require("./survival");
+const { log } = require("./activity");
 
 class BotConnection {
   constructor(port, getObservation, getBot) {
@@ -20,6 +21,13 @@ class BotConnection {
     this.server = null;
     this.socket = null;
     this.lastSeq = -1;
+    this.trainerStatus = null;
+    this.onMission = null; // set by index.js; the policy's mission skills start missions
+    this.onReset = null;   // set by index.js; a new episode ends any running mission
+  }
+
+  connected() {
+    return Boolean(this.socket && !this.socket.destroyed);
   }
 
   start() {
@@ -31,6 +39,7 @@ class BotConnection {
         return;
       }
       console.log(`[conn] python connected from ${socket.remoteAddress}`);
+      log("Trainer connected");
       this.socket = socket;
       socket.setEncoding("utf8");
       let buffer = "";
@@ -53,6 +62,8 @@ class BotConnection {
       socket.on("close", () => {
         if (this.socket !== socket) return;
         this.socket = null;
+        this.trainerStatus = null;
+        log("Trainer disconnected");
         const bot = this.getBot();
         if (bot) { releaseAllControls(bot); bot.pathfinder?.setGoal(null); }
       });
@@ -93,6 +104,12 @@ class BotConnection {
       return;
     }
 
+    // What the trainer is doing, shown on the dashboard.
+    if (msg.status && typeof msg.status === "object") {
+      logStatusChange(this.trainerStatus, msg.status);
+      this.trainerStatus = msg.status;
+    }
+
     const bot = this.getBot();
     if (!bot?.harvyReady || !bot.entity) {
       this.send({ error: "bot_not_ready" });
@@ -106,6 +123,7 @@ class BotConnection {
     }
     // Reset command.
     if (msg.reset) {
+      this.onReset?.();
       releaseAllControls(bot);
       bot.pathfinder?.setGoal(null);
       this.lastSeq = -1;
@@ -118,8 +136,23 @@ class BotConnection {
 
     // Apply survival layer first.
     const survival = checkSurvival(bot);
-    if (!survival.active && msg.action) await applyAction(bot, msg.action);
-    if (msg.chat && !/^[\s/]/.test(msg.chat)) bot.chat(msg.chat);
+    if (msg.action?.mission && this.onMission) {
+      try {
+        this.onMission(bot, msg.action.mission, msg.action.more);
+      } catch (err) {
+        console.warn("[conn] mission failed to start:", err.message);
+      }
+    }
+
+    // During a mission the mission drives; the paused policy only sends noops.
+    if (!survival.active && msg.action && !bot.harvyMission) {
+      // One failed action must not drop the trainer's connection mid-episode.
+      try {
+        await applyAction(bot, msg.action);
+      } catch (err) {
+        console.warn("[conn] action failed:", err.message);
+      }
+    }
     await bot.waitForTicks(1);
     if (this.socket === socket && !socket.destroyed && this.getBot() === bot) {
       this.sendObservation(seq, survival.active);
@@ -152,6 +185,24 @@ class BotConnection {
       this.server.close();
       this.server = null;
     }
+  }
+}
+
+// Skill starts/ends and lessons go to the activity feed; per-tick actions
+// are too frequent and only show live on the dashboard.
+function logStatusChange(prev, next) {
+  const pretty = (s) => String(s).replace(/_/g, " ");
+  if (prev?.skill && next.skill !== prev.skill) {
+    // skill_action now belongs to whatever ran this tick, so it is only the
+    // finishing reason when no new skill took over.
+    log(next.skill ? `${prev.skill} skill interrupted`
+      : `${prev.skill} skill ended${next.skill_action ? ` (${pretty(next.skill_action)})` : ""}`);
+  }
+  if (next.skill && next.skill !== prev?.skill) log(`Policy chose the ${next.skill} skill`);
+  if (next.coach && next.coach !== prev?.coach) log(next.coach);
+  const lesson = next.learning;
+  if (lesson && lesson.demos !== prev?.learning?.demos) {
+    log(`Practised ${lesson.session} demonstrated action${lesson.session === 1 ? "" : "s"} (imitation loss ${lesson.loss})`);
   }
 }
 

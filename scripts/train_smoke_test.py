@@ -74,7 +74,7 @@ def train_command(work: Path, port: int) -> list[str]:
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return [
         sys.executable, str(ROOT / "src/train.py"), "--config", str(config_path),
-        "--output_dir", str(work / "out"), "--memory_dir", str(work / "memory"),
+        "--output_dir", str(work / "out"),
         "--total_timesteps", str(ROLLOUT_STEPS), "--device", "cpu",
     ]
 

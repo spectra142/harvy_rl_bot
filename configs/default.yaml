@@ -25,10 +25,9 @@ environment:
   render_mode: null
 
 owner:
-  # Set to YOUR Minecraft username. The bot will only obey chat commands from
-  # this account (and anyone you explicitly trust with 'harvy trust <name>').
+  # Set to YOUR Minecraft username. The bot only obeys "harvy ..." chat
+  # commands from this account (HARVY_OWNER overrides it).
   name: "YOUR_MINECRAFT_USERNAME_HERE"
-  uuid: ""
 
 training:
   total_timesteps: 5_000_000
@@ -61,3 +60,43 @@ rewards:
   death: -10.0
   item_pickup: 0.1
   clip: 1.0
+
+dashboard:
+  # Web dashboard served by the Mineflayer process (node bot/index.js).
+  # Keep host on 127.0.0.1: anyone who can open the page can drive the bot.
+  host: "127.0.0.1"
+  port: 8080
+  # Press a control key while autopilot is on to take over; control returns to
+  # the bot after this many seconds without input. Turn autopilot off to keep it.
+  takeover_seconds: 5
+  # Live 3D first-person view of the bot (prismarine-viewer), shown on the
+  # dashboard. Bound to the same host as the dashboard. 0 turns it off.
+  viewer_port: 3007
+  # Learning from your driving (used by src/train.py). Each time you hand control
+  # back, the policy does demo_epochs supervised passes over what you just did
+  # (plus older demos). Raise demo_learning_rate for stronger imitation, lower
+  # it if your sessions override what PPO has learned.
+  demo_epochs: 10
+  demo_learning_rate: 1.0e-3
+  demo_batch_size: 64
+  max_demos: 20000
+
+coach:
+  # An AI model steps in when Harvy is stuck (not moving, or losing health) while
+  # nobody is driving, and checks his skill choice every check_minutes. It picks
+  # one of his skills; the policy learns to copy each pick. Used by src/train.py.
+  enabled: true
+  # Ollama runs on this PC and answers every call (https://ollama.com).
+  ollama_model: "qwen3.5:4b"
+  ollama_url: "http://127.0.0.1:11434"
+  # Claude is asked only when Harvy is stuck again soon after an Ollama rescue,
+  # and only if ANTHROPIC_API_KEY (or an `ant auth login` profile) is set.
+  claude_model: "claude-opus-5-5"
+  stuck_seconds: 10
+  check_minutes: 5
+
+# With nothing else to do (no trainer, no mission, nobody driving), Harvy plays
+# on its own: wooden then stone tools, food, a bed, torches, iron tools and
+# armor, a bow, then diamond tools. It skips what it has and moves on from goals
+# that fail. Read by the bot (node bot/index.js); HARVY_AUTOPLAY=0 also turns it off.
+autoplay: true

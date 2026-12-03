@@ -14,12 +14,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from common.config import load_config
 from env.minecraft_env import MinecraftEnv
+from env.coach import Coach
 from agent.ppo_agent import create_ppo_agent, make_vec_env, load_agent
-from agent.callbacks import HarvyTrainingCallback, find_latest_checkpoint, save_checkpoint
-from memory.knowledge_base import KnowledgeBase
-from memory.experience_replay import ExperienceReplay
-from memory.trust_manager import TrustManager
-from common.command_queue import CommandQueue
+from agent.callbacks import DemoLearner, HarvyTrainingCallback, find_latest_checkpoint, save_checkpoint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,12 +38,6 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="./checkpoints",
         help="Directory for checkpoints and logs",
-    )
-    parser.add_argument(
-        "--memory_dir",
-        type=str,
-        default="./memory",
-        help="Directory for SQLite memory database",
     )
     parser.add_argument(
         "--total_timesteps",
@@ -75,12 +66,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def make_env(config: dict, rank: int = 0, kb=None, replay=None, tm=None, cq=None):
+def make_env(config: dict, rank: int = 0):
     """Factory for a single MinecraftEnv."""
     env_cfg = config["environment"]
     reward_cfg = config.get("rewards", {})
 
     def _init():
+        coach_cfg = dict(config.get("coach") or {})
+        coach = Coach(**coach_cfg) if coach_cfg.pop("enabled", False) else None
         env = MinecraftEnv(
             host=env_cfg.get("host", "localhost"),
             port=env_cfg.get("port", 9876) + rank,
@@ -88,10 +81,7 @@ def make_env(config: dict, rank: int = 0, kb=None, replay=None, tm=None, cq=None
             tcp_timeout=env_cfg.get("tcp_timeout", 30.0),
             reward_config=reward_cfg,
             render_mode=env_cfg.get("render_mode", None),
-            knowledge_base=kb,
-            replay_buffer=replay,
-            trust_manager=tm,
-            command_queue=cq,
+            coach=coach,
         )
         return env
 
@@ -122,26 +112,7 @@ def main():
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
 
-    memory_dir = Path(args.memory_dir)
-    memory_dir.mkdir(parents=True, exist_ok=True)
-    db_path = str(memory_dir / "harvy_memory.db")
-
     with ExitStack() as stack:
-        kb = KnowledgeBase(db_path)
-        stack.callback(kb.close)
-        replay = ExperienceReplay(db_path)
-        stack.callback(replay.close)
-        tm = TrustManager(kb)
-        cq = CommandQueue(db_path)
-        stack.callback(cq.close)
-
-        owner_cfg = config.get("owner", {})
-        owner_name = owner_cfg.get("name", "")
-        owner_uuid = owner_cfg.get("uuid", "")
-        if owner_name:
-            tm.set_owner(owner_uuid or owner_name, owner_name)
-            logger.info("Owner set to %s", owner_name)
-
         train_cfg = config["training"]
         total_timesteps = train_cfg["total_timesteps"] if args.total_timesteps is None else args.total_timesteps
         device = args.device or train_cfg.get("device", "auto")
@@ -150,10 +121,8 @@ def main():
 
         logger.info("Creating %d environment(s)", args.n_envs)
         if args.n_envs == 1:
-            env = make_env(config, 0, kb=kb, replay=replay, tm=tm, cq=cq)()
+            env = make_env(config, 0)()
         else:
-            # Note: shared KB across SubprocVecEnv is not thread-safe; for now only
-            # single-env training persists memory per run. Multi-env is future work.
             env = make_vec_env(
                 [make_env(config, i) for i in range(args.n_envs)],
                 n_envs=args.n_envs,
@@ -189,9 +158,16 @@ def main():
             )
 
         checkpoint_freq = train_cfg.get("checkpoint_freq", 100_000)
+        dash_cfg = config.get("dashboard") or {}
         callback = HarvyTrainingCallback(
             checkpoint_dir=str(ckpt_dir),
             checkpoint_freq=checkpoint_freq,
+            demo_learner=DemoLearner(
+                epochs=dash_cfg.get("demo_epochs", 10),
+                batch_size=dash_cfg.get("demo_batch_size", 64),
+                max_demos=dash_cfg.get("max_demos", 20_000),
+                learning_rate=float(dash_cfg.get("demo_learning_rate", 1e-3)),
+            ),
             verbose=1,
         )
 

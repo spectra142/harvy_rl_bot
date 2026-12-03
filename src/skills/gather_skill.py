@@ -57,7 +57,7 @@ class GatherSkill(BaseSkill):
         dz = z - 5
         dist = math.sqrt(dx * dx + dy * dy + dz * dz)
 
-        yaw_error = self._yaw_error_to_point(obs, dx, dz)
+        yaw_error = self.yaw_error(obs, dx, dz)
         if (dx or dz) and abs(yaw_error) > 10:
             info["action"] = "face"
             return self._turn_left_15 if yaw_error > 0 else self._turn_right_15, -0.01, False, info
@@ -89,13 +89,3 @@ class GatherSkill(BaseSkill):
                             best_dist = dist
                             best = (x, z, y)
         return best
-
-    def _yaw_error_to_point(self, obs: Dict[str, np.ndarray], dx: float, dz: float) -> float:
-        yaw_to_target = math.degrees(math.atan2(-dx, -dz))
-        self_yaw = float(obs["self_yaw"][0])
-        error = yaw_to_target - self_yaw
-        while error > 180:
-            error -= 360
-        while error < -180:
-            error += 360
-        return error
